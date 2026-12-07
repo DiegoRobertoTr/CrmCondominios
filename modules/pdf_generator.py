@@ -64,6 +64,7 @@ PLANOS = [
     "800MB + 1 Streaming: R$119,99 com 50% de desconto nos 3 primeiros meses",
     "600MB + 1 Streaming: R$99,99",
     "600MB+Canais: 69,99",
+    "600MB+Sky: 169,98",
     "600MB+Trace Canais Novo: 99,99",
     "800MB+Trace Canais Novo: 99,99",
     "800MB+Canais: 69,99",
