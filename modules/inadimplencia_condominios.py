@@ -3,17 +3,11 @@ Módulo: Inadimplência Condomínios
 ==================================
 Análise dedicada de inadimplência (atrasos financeiros) por condomínio e por zona/região.
 
-Funcionalidades:
-- Filtro de período (presets + personalizado)
-- Seleção de condomínios (todos pré-selecionados, ou subconjunto)
-- Evolução mensal da inadimplência por condomínio
-- Evolução por zona/região no mesmo período
-- KPIs, tabela pivô, heatmap e exportação Excel
-
-Reaproveita toda a infraestrutura de dados do módulo relatorios_condominios:
-- condominios_dados_clientes
-- condominios_dados_condominios
-- condominios_dados_parcelas (DataFrame já carregado do GridFS/Parquet)
+Novidades desta versão:
+- Botão "🔄 Carregar Últimos Dados" na tela inicial
+  → restaura condominios_dados_* a partir do MongoDB/GridFS
+    (mesma base usada em Relatórios Condomínios)
+- Fallback em camadas para compatibilidade com o relatorios_condominios
 """
 import streamlit as st
 import pandas as pd
@@ -21,6 +15,7 @@ import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timedelta
+from urllib.parse import quote_plus
 import io
 import calendar
 import warnings
@@ -37,19 +32,15 @@ MESES_PT_LONGO = {
     5: 'Maio', 6: 'Junho', 7: 'Julho', 8: 'Agosto',
     9: 'Setembro', 10: 'Outubro', 11: 'Novembro', 12: 'Dezembro'
 }
-
-STATUS_PAGO_SET = {
-    'pago', 'paga', 'pagos', 'pagas',
-    'recebida', 'recebido', 'recebidas', 'recebidos',
-    'quitado', 'quitada', 'quitados', 'quitadas',
-    'liquidado', 'liquidada', 'liquidados', 'liquidadas',
-    'baixado', 'baixada'
-}
 STATUS_IGNORAR_SET = {
     'cancelado', 'cancelada', 'cancelados', 'canceladas',
     'isento', 'isenta', 'isentos', 'isentas',
     'estornado', 'estornada', 'estornados', 'estornadas'
 }
+
+PARCELAS_GRIDFS_MODULE = 'condominios_parcelas'
+COLECAO_DADOS_PROCESSADOS = 'condominios_relatorios'
+COLECAO_METADADOS = 'condominios_meta'
 
 
 # ==================== HELPERS ====================
@@ -61,7 +52,6 @@ def _normalizar_status(serie: pd.Series) -> pd.Series:
 
 
 def _identificar_coluna_data(df: pd.DataFrame):
-    """Localiza a coluna de data de cadastro do cliente."""
     for col in df.columns:
         cl = col.lower()
         if 'data' in cl and 'cadastro' in cl:
@@ -87,7 +77,6 @@ def _formatar_moeda_br(v):
 
 
 def _dataframe_disponivel() -> bool:
-    """Verifica se os dados base estão carregados."""
     return (
         st.session_state.get('condominios_dados_clientes') is not None
         and st.session_state.get('condominios_dados_condominios') is not None
@@ -95,28 +84,126 @@ def _dataframe_disponivel() -> bool:
     )
 
 
+# ==================== RESTAURAÇÃO DE DADOS ====================
+
+def _mongo_client():
+    """Conexão MongoDB usando os mesmos secrets do auth.py."""
+    from pymongo import MongoClient
+    try:
+        u = st.secrets["mongo"]["MONGO_USERNAME"]
+        p = st.secrets["mongo"]["MONGO_PASSWORD"]
+        c = st.secrets["mongo"]["MONGO_CLUSTER_URL"]
+    except KeyError:
+        u = st.secrets.get("MONGO_USERNAME", "")
+        p = st.secrets.get("MONGO_PASSWORD", "")
+        c = st.secrets.get("MONGO_CLUSTER_URL", "cluster0.6eywlbl.mongodb.net")
+    uri = f"mongodb+srv://{quote_plus(u)}:{quote_plus(p)}@{c}/?retryWrites=true&w=majority&appName=Cluster0"
+    return MongoClient(uri)
+
+
+def _restaurar_dados_do_mongodb():
+    """
+    Restaura st.session_state['condominios_dados_*'] a partir do MongoDB/GridFS.
+    Retorna (sucesso: bool, mensagem: str).
+    """
+    try:
+        from bson import ObjectId
+        from gridfs import GridFS
+
+        client = _mongo_client()
+        db = client.crm_db
+
+        # 1. Último batch em condominios_meta
+        meta = db[COLECAO_METADADOS].find_one(sort=[("timestamp", -1)])
+        if not meta:
+            return False, "Nenhum metadado encontrado em `condominios_meta`. Importe a planilha no módulo Relatórios Condomínios primeiro."
+
+        batch_id = meta.get("batch_id") or meta.get("_import_batch") or meta.get("file_id")
+        if not batch_id:
+            return False, "Metadado encontrado, mas sem `batch_id`. Reimporte a planilha no Relatórios Condomínios."
+
+        # 2. Carregar Clientes e Condomínios
+        #    (a coleção condominios_relatorios guarda documentos com campo 'tipo')
+        filtro = {"_import_batch": batch_id}
+        df_clientes = pd.DataFrame(
+            list(db[COLECAO_DADOS_PROCESSADOS].find(
+                {**filtro, "tipo": "clientes"}, {"_id": 0, "_import_batch": 0, "tipo": 0}
+            ).batch_size(5000))
+        )
+        df_condominios = pd.DataFrame(
+            list(db[COLECAO_DADOS_PROCESSADOS].find(
+                {**filtro, "tipo": "condominios"}, {"_id": 0, "_import_batch": 0, "tipo": 0}
+            ).batch_size(5000))
+        )
+
+        # Fallback: se não houver campo 'tipo', tenta heurística por colunas
+        if df_clientes.empty or df_condominios.empty:
+            docs = list(db[COLECAO_DADOS_PROCESSADOS].find(
+                {"_import_batch": batch_id}, {"_id": 0, "_import_batch": 0}
+            ).limit(200000))
+            if not docs:
+                return False, "Nenhum documento encontrado em `condominios_relatorios` para este batch."
+            df_all = pd.DataFrame(docs)
+            if 'CONDOMANIO' in df_all.columns:
+                df_clientes = df_all[df_all['CONDOMANIO'].notna()].copy()
+            if 'Condomínio' in df_all.columns:
+                df_condominios = df_all[df_all['Condomínio'].notna()].copy()
+
+        # 3. Parcelas via GridFS (Parquet)
+        fs = GridFS(db)
+        parquet_files = list(
+            db['fs.files'].find({"module": PARCELAS_GRIDFS_MODULE}).sort("uploadDate", -1).limit(1)
+        )
+        if not parquet_files:
+            # Fallback 2: tentar achar pelo batch_id no metadata
+            parquet_files = list(
+                db['fs.files'].find({"metadata.batch_id": batch_id}).sort("uploadDate", -1).limit(1)
+            )
+
+        if not parquet_files:
+            return False, "Parquet da aba 'Base Parcelas' não encontrado no GridFS. Reimporte a planilha."
+
+        try:
+            import pyarrow.parquet as pq
+        except ImportError:
+            return False, "Biblioteca `pyarrow` não instalada. Adicione ao requirements.txt."
+
+        file_id = parquet_files[0]['_id']
+        grid_out = fs.get(file_id)
+        df_parcelas = pq.read_table(grid_out).to_pandas()
+
+        # 4. Validar mínimo
+        if df_clientes.empty and df_condominios.empty:
+            return False, "Dados de Clientes e Condomínios vazios. Reimporte a planilha."
+        if df_parcelas.empty:
+            return False, "Base de Parcelas vazia no GridFS. Reimporte a planilha."
+
+        # 5. Popular session_state
+        st.session_state['condominios_dados_clientes'] = df_clientes
+        st.session_state['condominios_dados_condominios'] = df_condominios
+        st.session_state['condominios_dados_parcelas'] = df_parcelas
+        st.session_state['condominios_file_id'] = file_id
+        st.session_state['condominios_meta'] = meta
+        st.session_state['condominios_processado'] = True
+
+        return True, (
+            f"✅ Dados carregados com sucesso! "
+            f"Clientes: {len(df_clientes):,} · Condomínios: {len(df_condominios):,} · "
+            f"Parcelas: {len(df_parcelas):,}".replace(",", ".")
+        )
+
+    except Exception as e:
+        return False, f"❌ Erro ao restaurar dados: {e}"
+
+
 # ==================== CÁLCULO PRINCIPAL ====================
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _calcular_inadimplencia_evolutiva(
-    _clientes_hash,
-    _condominios_hash,
-    _parcelas_hash,
-    data_inicio_iso: str,
-    data_fim_iso: str,
-    condominios_ids: tuple,
-    dias_atraso_minimo: int,
+    _clientes_hash, _condominios_hash, _parcelas_hash,
+    data_inicio_iso: str, data_fim_iso: str,
+    condominios_ids: tuple, dias_atraso_minimo: int,
 ):
-    """
-    Calcula, mês a mês, a inadimplência agregada por condomínio.
-
-    Conceitos:
-    - Para cada mês de referência no período, considera-se "inadimplente"
-      toda parcela A RECEBER cuja data de vencimento seja <= (fim do mês - dias_atraso_minimo).
-    - Percentual de inadimplência do condomínio no mês =
-      (clientes com >=1 parcela vencida) / (clientes ativos do condomínio) * 100
-    - Valor em atraso = soma dos valores das parcelas vencidas.
-    """
     df_clientes = st.session_state.get('condominios_dados_clientes')
     df_condominios = st.session_state.get('condominios_dados_condominios')
     df_parcelas = st.session_state.get('condominios_dados_parcelas')
@@ -127,7 +214,6 @@ def _calcular_inadimplencia_evolutiva(
     data_inicio = datetime.fromisoformat(data_inicio_iso)
     data_fim = datetime.fromisoformat(data_fim_iso)
 
-    # ---- 1. Normalizar bases ----
     cli = df_clientes.copy()
     cond = df_condominios.copy()
     parc = df_parcelas.copy()
@@ -139,7 +225,6 @@ def _calcular_inadimplencia_evolutiva(
     cli['ID'] = pd.to_numeric(cli['ID'], errors='coerce').fillna(0).astype(int)
     cond['ID'] = pd.to_numeric(cond['ID'], errors='coerce').fillna(0).astype(int)
 
-    # Apenas condomínios selecionados
     if condominios_ids:
         cond = cond[cond['ID'].isin(list(condominios_ids))]
         cli = cli[cli['CONDOMANIO'].isin(list(condominios_ids))]
@@ -147,13 +232,11 @@ def _calcular_inadimplencia_evolutiva(
     if cond.empty or cli.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
-    # Normalizar status dos clientes
     status_cli = _normalizar_status(cli.get('STATUS ACESSO', pd.Series()))
     cli['_is_ativo'] = status_cli.str.contains(
         'ativo|ativado|em uso|normal|ok', na=False
     ) & ~status_cli.str.contains('cancel|desativ|inativo|bloq|suspens', na=False)
 
-    # Normalizar parcelas
     col_id_p = 'ID' if 'ID' in parc.columns else None
     col_venc = 'DATA DO VENCIMENTO' if 'DATA DO VENCIMENTO' in parc.columns else None
     col_status_p = 'STATUS' if 'STATUS' in parc.columns else None
@@ -166,7 +249,6 @@ def _calcular_inadimplencia_evolutiva(
     parc[col_venc] = pd.to_datetime(parc[col_venc], errors='coerce')
     parc[col_valor] = pd.to_numeric(parc[col_valor], errors='coerce').fillna(0.0)
     parc['_status_norm'] = _normalizar_status(parc[col_status_p])
-
     parc['_is_a_receber'] = parc['_status_norm'].str.contains('a receber|areceber', na=False)
     parc['_is_ignorar'] = parc['_status_norm'].isin(STATUS_IGNORAR_SET)
     parc = parc[~parc['_is_ignorar'] & parc[col_venc].notna()].copy()
@@ -174,18 +256,15 @@ def _calcular_inadimplencia_evolutiva(
     if parc.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
-    # Mapa condomínio -> clientes
     mapa_cli_cond = cli[['ID', 'CONDOMANIO', '_is_ativo']].drop_duplicates('ID')
     total_ativos_por_cond = (
         mapa_cli_cond[mapa_cli_cond['_is_ativo']]
         .groupby('CONDOMANIO').size().rename('clientes_ativos')
     )
 
-    # Mapa condomínio -> nome / região
     mapa_cond_nome = dict(zip(cond['ID'], cond['Condomínio'])) if 'Condomínio' in cond.columns else {}
     mapa_cond_regiao = dict(zip(cond['ID'], cond['Região'])) if 'Região' in cond.columns else {}
 
-    # ---- 2. Iterar mês a mês no período ----
     parcelas_areceber = parc[parc['_is_a_receber']].copy()
     parcelas_areceber = parcelas_areceber.merge(
         mapa_cli_cond[['ID', 'CONDOMANIO']], on='ID', how='inner'
@@ -196,7 +275,6 @@ def _calcular_inadimplencia_evolutiva(
     while cursor <= data_fim:
         ultimo_dia = calendar.monthrange(cursor.year, cursor.month)[1]
         fim_mes = datetime(cursor.year, cursor.month, ultimo_dia)
-        # Data limite: parcela é considerada inadimplente se vencida há >= dias_atraso_minimo
         data_limite_venc = fim_mes - timedelta(days=dias_atraso_minimo)
 
         mask_venc = (
@@ -216,21 +294,15 @@ def _calcular_inadimplencia_evolutiva(
                 'CONDOMANIO', 'clientes_inadimplentes', 'parcelas_vencidas', 'valor_em_atraso'
             ])
 
-        # Garantir todos os condomínios no mês
         todos = pd.DataFrame({'CONDOMANIO': cond['ID'].tolist()})
         agg = todos.merge(agg, on='CONDOMANIO', how='left').fillna({
-            'clientes_inadimplentes': 0,
-            'parcelas_vencidas': 0,
-            'valor_em_atraso': 0.0,
+            'clientes_inadimplentes': 0, 'parcelas_vencidas': 0, 'valor_em_atraso': 0.0,
         })
-
         agg['clientes_ativos'] = agg['CONDOMANIO'].map(total_ativos_por_cond).fillna(0).astype(int)
         agg['taxa_inadimplencia'] = np.where(
             agg['clientes_ativos'] > 0,
-            agg['clientes_inadimplentes'] / agg['clientes_ativos'] * 100,
-            0.0
+            agg['clientes_inadimplentes'] / agg['clientes_ativos'] * 100, 0.0
         ).round(2)
-
         agg['Condomínio'] = agg['CONDOMANIO'].map(mapa_cond_nome).fillna(agg['CONDOMANIO'].astype(str))
         agg['Região'] = agg['CONDOMANIO'].map(mapa_cond_regiao).fillna('N/A')
         agg['ano'] = cursor.year
@@ -246,7 +318,6 @@ def _calcular_inadimplencia_evolutiva(
 
     df_evolutivo = pd.concat(resultados, ignore_index=True)
 
-    # ---- 3. Consolidado por condomínio (média do período) ----
     df_consolidado = df_evolutivo.groupby(['CONDOMANIO', 'Condomínio', 'Região'], as_index=False).agg(
         clientes_ativos=('clientes_ativos', 'last'),
         media_clientes_inadimplentes=('clientes_inadimplentes', 'mean'),
@@ -261,7 +332,6 @@ def _calcular_inadimplencia_evolutiva(
         'valor_total_acumulado': 2,
     }).sort_values('media_taxa_inadimplencia', ascending=False).reset_index(drop=True)
 
-    # ---- 4. Consolidado por região ----
     df_regiao = df_evolutivo.groupby(['periodo', 'mes_label', 'Região'], as_index=False).agg(
         clientes_ativos=('clientes_ativos', 'sum'),
         clientes_inadimplentes=('clientes_inadimplentes', 'sum'),
@@ -270,21 +340,8 @@ def _calcular_inadimplencia_evolutiva(
     )
     df_regiao['taxa_inadimplencia'] = np.where(
         df_regiao['clientes_ativos'] > 0,
-        df_regiao['clientes_inadimplentes'] / df_regiao['clientes_ativos'] * 100,
-        0.0
+        df_regiao['clientes_inadimplentes'] / df_regiao['clientes_ativos'] * 100, 0.0
     ).round(2)
-
-    df_regiao_consolidado = df_regiao.groupby('Região', as_index=False).agg(
-        clientes_ativos=('clientes_ativos', 'last'),
-        media_taxa_inadimplencia=('taxa_inadimplencia', 'mean'),
-        max_taxa_inadimplencia=('taxa_inadimplencia', 'max'),
-        valor_total_acumulado=('valor_em_atraso', 'sum'),
-        num_condominios=('num_condominios', 'max'),
-    ).round({
-        'media_taxa_inadimplencia': 2,
-        'max_taxa_inadimplencia': 2,
-        'valor_total_acumulado': 2,
-    }).sort_values('media_taxa_inadimplencia', ascending=False).reset_index(drop=True)
 
     return df_evolutivo, df_consolidado, df_regiao
 
@@ -302,14 +359,34 @@ def render_inadimplencia_condominios():
         "Utiliza a base de parcelas já importada no módulo de Relatórios Condomínios."
     )
 
+    # ---------- TELA DE CARREGAMENTO ----------
     if not _dataframe_disponivel():
         st.warning(
-            "⚠️ **Base de dados não carregada.**\n\n"
-            "Acesse primeiro o módulo **Relatórios Condomínios** e importe a planilha "
-            "(abas de Clientes, Condomínios e Parcelas). Este módulo reutiliza esses dados."
+            "⚠️ **Base de dados não carregada nesta sessão.**\n\n"
+            "Se você já importou a planilha no módulo **Relatórios Condomínios**, "
+            "clique no botão abaixo para restaurar os dados do banco de dados (MongoDB/GridFS) "
+            "sem precisar reenviar o arquivo."
         )
+
+        col_b1, col_b2 = st.columns([2, 3])
+        with col_b1:
+            if st.button("🔄 Carregar Últimos Dados do Banco", type="primary", use_container_width=True):
+                with st.spinner("🔍 Buscando dados no MongoDB/GridFS..."):
+                    ok, msg = _restaurar_dados_do_mongodb()
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+        with col_b2:
+            st.info(
+                "💡 **Prefere reenviar o arquivo?** "
+                "Vá em **Relatórios Condomínios** → Importar planilha. "
+                "Depois volte aqui — os dados serão lidos automaticamente."
+            )
         return
 
+    # ---------- DADOS DISPONÍVEIS ----------
     df_clientes = st.session_state['condominios_dados_clientes']
     df_condominios = st.session_state['condominios_dados_condominios']
 
@@ -317,23 +394,14 @@ def render_inadimplencia_condominios():
         st.error("❌ Base de condomínios inválida ou vazia.")
         return
 
-    # ---------- FILTROS DE PERÍODO ----------
     st.markdown("### 🎛️ Filtros")
-
     col_p1, col_p2 = st.columns([2, 2])
     with col_p1:
         periodo_preset = st.selectbox(
             "📅 Período de análise:",
-            options=[
-                "Último trimestre",
-                "Último semestre",
-                "Último ano",
-                "Últimos 2 anos",
-                "Ano atual",
-                "Personalizado",
-            ],
-            index=1,
-            key="inad_periodo_preset",
+            options=["Último trimestre", "Último semestre", "Último ano",
+                     "Últimos 2 anos", "Ano atual", "Personalizado"],
+            index=1, key="inad_periodo_preset",
         )
     with col_p2:
         dias_atraso_minimo = st.slider(
@@ -347,23 +415,14 @@ def render_inadimplencia_condominios():
     if periodo_preset == "Personalizado":
         col_d1, col_d2 = st.columns(2)
         with col_d1:
-            d_ini = st.date_input(
-                "Data inicial:",
-                value=(hoje - timedelta(days=180)).date(),
-                key="inad_data_ini",
-            )
+            d_ini = st.date_input("Data inicial:", value=(hoje - timedelta(days=180)).date(), key="inad_data_ini")
         with col_d2:
             d_fim = st.date_input("Data final:", value=hoje.date(), key="inad_data_fim")
         data_inicio = datetime.combine(d_ini, datetime.min.time())
         data_fim = datetime.combine(d_fim, datetime.max.time())
     else:
         data_fim = hoje
-        mapa_dias = {
-            "Último trimestre": 90,
-            "Último semestre": 180,
-            "Último ano": 365,
-            "Últimos 2 anos": 730,
-        }
+        mapa_dias = {"Último trimestre": 90, "Último semestre": 180, "Último ano": 365, "Últimos 2 anos": 730}
         if periodo_preset == "Ano atual":
             data_inicio = datetime(hoje.year, 1, 1)
         else:
@@ -375,9 +434,7 @@ def render_inadimplencia_condominios():
         f"⏱️ Atraso mínimo: **{dias_atraso_minimo} dias**"
     )
 
-    # ---------- SELEÇÃO DE CONDOMÍNIOS ----------
     st.markdown("### 🏢 Condomínios")
-
     cond_sorted = df_condominios.sort_values('Condomínio')
     mapa_nome_id = dict(zip(cond_sorted['Condomínio'].astype(str), cond_sorted['ID'].astype(int)))
     todos_nomes = list(mapa_nome_id.keys())
@@ -386,8 +443,7 @@ def render_inadimplencia_condominios():
     with col_s1:
         nomes_selecionados = st.multiselect(
             "Selecione os condomínios (todos vêm pré-selecionados):",
-            options=todos_nomes,
-            default=todos_nomes,
+            options=todos_nomes, default=todos_nomes,
             key="inad_condominios_selecionados",
             help="Remova itens para focar em condomínios específicos."
         )
@@ -408,7 +464,6 @@ def render_inadimplencia_condominios():
 
     ids_selecionados = tuple(sorted({mapa_nome_id[n] for n in nomes_selecionados}))
 
-    # ---------- CÁLCULO ----------
     with st.spinner("🔄 Calculando evolução da inadimplência..."):
         df_evolutivo, df_consolidado, df_regiao = _calcular_inadimplencia_evolutiva(
             _clientes_hash=id(df_clientes),
@@ -427,17 +482,14 @@ def render_inadimplencia_condominios():
         )
         return
 
-    # ---------- KPIs GERAIS ----------
     st.markdown("---")
     st.markdown("### 📌 Visão Geral do Período")
-
     ultimo_mes = df_evolutivo[df_evolutivo['periodo'] == df_evolutivo['periodo'].max()]
     total_inad_ultimo = int(ultimo_mes['clientes_inadimplentes'].sum())
     total_ativos_ultimo = int(ultimo_mes['clientes_ativos'].sum())
     taxa_ultimo = (total_inad_ultimo / total_ativos_ultimo * 100) if total_ativos_ultimo > 0 else 0.0
     valor_total = df_evolutivo['valor_em_atraso'].sum()
 
-    # Variação vs primeiro mês do período
     primeiro_mes = df_evolutivo[df_evolutivo['periodo'] == df_evolutivo['periodo'].min()]
     tax_ini = primeiro_mes['taxa_inadimplencia'].mean() if not primeiro_mes.empty else 0
     tax_fim = ultimo_mes['taxa_inadimplencia'].mean() if not ultimo_mes.empty else 0
@@ -445,59 +497,40 @@ def render_inadimplencia_condominios():
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("🏢 Condomínios analisados", len(df_consolidado))
-    c2.metric(
-        "📉 Taxa média inadimplência (últ. mês)",
-        f"{taxa_ultimo:.1f}%",
-        delta=f"{delta_taxa:+.1f} p.p. vs início",
-    )
+    c2.metric("📉 Taxa média inadimplência (últ. mês)", f"{taxa_ultimo:.1f}%",
+              delta=f"{delta_taxa:+.1f} p.p. vs início")
     c3.metric("👥 Clientes inadimplentes (últ. mês)", _formatar_numero_br(total_inad_ultimo))
     c4.metric("💰 Valor acumulado em atraso", _formatar_moeda_br(valor_total))
 
-    # ---------- EVOLUÇÃO POR CONDOMÍNIO ----------
     st.markdown("---")
     st.markdown("### 📈 Evolução da Inadimplência por Condomínio")
-
     visualizacao = st.radio(
         "Visualização:",
         options=["📊 Linhas (taxa %)", "🔥 Heatmap (taxa %)", "📋 Tabela Pivô"],
-        horizontal=True,
-        key="inad_visualizacao_cond",
+        horizontal=True, key="inad_visualizacao_cond",
     )
 
-    # Pivô de taxa
     pivot_taxa = df_evolutivo.pivot_table(
-        index='Condomínio',
-        columns='mes_label',
-        values='taxa_inadimplencia',
-        aggfunc='mean',
-        fill_value=0,
+        index='Condomínio', columns='mes_label', values='taxa_inadimplencia',
+        aggfunc='mean', fill_value=0,
     )
-    # Ordenar colunas cronologicamente
     ordem_meses = (
-        df_evolutivo[['periodo', 'mes_label']]
-        .drop_duplicates()
-        .sort_values('periodo')['mes_label']
-        .tolist()
+        df_evolutivo[['periodo', 'mes_label']].drop_duplicates()
+        .sort_values('periodo')['mes_label'].tolist()
     )
     pivot_taxa = pivot_taxa.reindex(columns=[c for c in ordem_meses if c in pivot_taxa.columns])
     pivot_taxa['Média Período'] = pivot_taxa.mean(axis=1).round(2)
     pivot_taxa = pivot_taxa.sort_values('Média Período', ascending=False).reset_index()
 
     if visualizacao == "📊 Linhas (taxa %)":
-        df_plot = df_evolutivo.copy()
         fig = px.line(
-            df_plot,
-            x='mes_label',
-            y='taxa_inadimplencia',
-            color='Condomínio',
-            markers=True,
+            df_evolutivo, x='mes_label', y='taxa_inadimplencia',
+            color='Condomínio', markers=True,
             title='📈 Taxa de Inadimplência (%) por Condomínio ao longo do tempo',
             labels={'taxa_inadimplencia': 'Taxa (%)', 'mes_label': 'Mês'},
         )
         fig.update_layout(
-            height=520,
-            xaxis_tickangle=-45,
-            hovermode='x unified',
+            height=520, xaxis_tickangle=-45, hovermode='x unified',
             legend=dict(orientation='v', yanchor='top', y=1, xanchor='left', x=1.02),
         )
         st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
@@ -505,24 +538,17 @@ def render_inadimplencia_condominios():
     elif visualizacao == "🔥 Heatmap (taxa %)":
         df_hm = pivot_taxa.set_index('Condomínio').drop(columns=['Média Período'], errors='ignore')
         fig = px.imshow(
-            df_hm,
-            labels=dict(x='Mês', y='Condomínio', color='Taxa %'),
-            color_continuous_scale='Reds',
-            aspect='auto',
-            text_auto='.1f',
+            df_hm, labels=dict(x='Mês', y='Condomínio', color='Taxa %'),
+            color_continuous_scale='Reds', aspect='auto', text_auto='.1f',
             title='🔥 Heatmap de Inadimplência (%)',
         )
-        fig.update_layout(
-            height=max(400, len(df_hm) * 25),
-            xaxis_tickangle=-45,
-        )
+        fig.update_layout(height=max(400, len(df_hm) * 25), xaxis_tickangle=-45)
         st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
 
     else:
         st.markdown("**Tabela Pivô — Taxa de Inadimplência (%) por mês**")
         st.dataframe(
-            pivot_taxa,
-            use_container_width=True,
+            pivot_taxa, use_container_width=True,
             height=min(600, 40 + 35 * len(pivot_taxa)),
             column_config={
                 col: st.column_config.NumberColumn(col, format='%.2f%%', width='small')
@@ -530,20 +556,15 @@ def render_inadimplencia_condominios():
             },
         )
 
-    # ---------- VALORES EM ATRASO ----------
     with st.expander("💰 Ver valores em atraso (R$) por condomínio/mês"):
         pivot_valor = df_evolutivo.pivot_table(
-            index='Condomínio',
-            columns='mes_label',
-            values='valor_em_atraso',
-            aggfunc='sum',
-            fill_value=0,
+            index='Condomínio', columns='mes_label', values='valor_em_atraso',
+            aggfunc='sum', fill_value=0,
         ).reindex(columns=[c for c in ordem_meses if c in df_evolutivo['mes_label'].unique()])
         pivot_valor['Total Período'] = pivot_valor.sum(axis=1).round(2)
         pivot_valor = pivot_valor.sort_values('Total Período', ascending=False).reset_index()
         st.dataframe(
-            pivot_valor,
-            use_container_width=True,
+            pivot_valor, use_container_width=True,
             height=min(600, 40 + 35 * len(pivot_valor)),
             column_config={
                 col: st.column_config.NumberColumn(col, format='R$ %.2f', width='small')
@@ -551,65 +572,61 @@ def render_inadimplencia_condominios():
             },
         )
 
-    # ---------- EVOLUÇÃO POR ZONA / REGIÃO ----------
     st.markdown("---")
     st.markdown("### 🗺️ Evolução por Zona / Região")
 
     if df_regiao.empty or 'Região' not in df_regiao.columns:
         st.info("ℹ️ Coluna 'Região' não encontrada na base de condomínios.")
     else:
-        # Pivô taxa por região
         pivot_regiao = df_regiao.pivot_table(
-            index='Região',
-            columns='mes_label',
-            values='taxa_inadimplencia',
-            aggfunc='mean',
-            fill_value=0,
+            index='Região', columns='mes_label', values='taxa_inadimplencia',
+            aggfunc='mean', fill_value=0,
         ).reindex(columns=[c for c in ordem_meses if c in df_regiao['mes_label'].unique()])
         pivot_regiao['Média Período'] = pivot_regiao.mean(axis=1).round(2)
         pivot_regiao = pivot_regiao.sort_values('Média Período', ascending=False).reset_index()
 
+        df_regiao_consolidado = df_regiao.groupby('Região', as_index=False).agg(
+            clientes_ativos=('clientes_ativos', 'last'),
+            media_taxa_inadimplencia=('taxa_inadimplencia', 'mean'),
+            max_taxa_inadimplencia=('taxa_inadimplencia', 'max'),
+            valor_total_acumulado=('valor_em_atraso', 'sum'),
+            num_condominios=('num_condominios', 'max'),
+        ).round({
+            'media_taxa_inadimplencia': 2,
+            'max_taxa_inadimplencia': 2,
+            'valor_total_acumulado': 2,
+        }).sort_values('media_taxa_inadimplencia', ascending=False).reset_index(drop=True)
+
         vis_reg = st.radio(
             "Visualização por região:",
             options=["📊 Linhas (taxa %)", "📊 Barras (média do período)", "📋 Tabela Pivô"],
-            horizontal=True,
-            key="inad_visualizacao_regiao",
+            horizontal=True, key="inad_visualizacao_regiao",
         )
 
         if vis_reg == "📊 Linhas (taxa %)":
             fig = px.line(
-                df_regiao,
-                x='mes_label',
-                y='taxa_inadimplencia',
-                color='Região',
-                markers=True,
+                df_regiao, x='mes_label', y='taxa_inadimplencia',
+                color='Região', markers=True,
                 title='📈 Taxa de Inadimplência (%) por Região',
                 labels={'taxa_inadimplencia': 'Taxa (%)', 'mes_label': 'Mês'},
             )
             fig.update_layout(height=480, xaxis_tickangle=-45, hovermode='x unified')
             st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
-
         elif vis_reg == "📊 Barras (média do período)":
             df_plot = pivot_regiao.sort_values('Média Período', ascending=True)
             fig = px.bar(
-                df_plot,
-                x='Média Período',
-                y='Região',
-                orientation='h',
-                color='Média Período',
-                color_continuous_scale='Reds',
+                df_plot, x='Média Período', y='Região', orientation='h',
+                color='Média Período', color_continuous_scale='Reds',
                 title='📊 Média de Inadimplência (%) por Região no período',
                 text='Média Período',
             )
             fig.update_traces(texttemplate='%{text:.2f}%', textposition='outside')
             fig.update_layout(height=420, coloraxis_showscale=False)
             st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
-
         else:
             st.markdown("**Tabela Pivô — Taxa de Inadimplência (%) por região**")
             st.dataframe(
-                pivot_regiao,
-                use_container_width=True,
+                pivot_regiao, use_container_width=True,
                 height=min(500, 40 + 35 * len(pivot_regiao)),
                 column_config={
                     col: st.column_config.NumberColumn(col, format='%.2f%%', width='small')
@@ -617,11 +634,9 @@ def render_inadimplencia_condominios():
                 },
             )
 
-        # Consolidado por região (cards)
         st.markdown("#### 🏆 Ranking de Regiões (média do período)")
         st.dataframe(
-            df_regiao_consolidado,
-            use_container_width=True,
+            df_regiao_consolidado, use_container_width=True,
             column_config={
                 'Região': st.column_config.TextColumn('Região'),
                 'clientes_ativos': st.column_config.NumberColumn('Clientes Ativos', format='%d'),
@@ -634,12 +649,10 @@ def render_inadimplencia_condominios():
             },
         )
 
-    # ---------- RANKING CONSOLIDADO DE CONDOMÍNIOS ----------
     st.markdown("---")
     st.markdown("### 🏆 Ranking de Condomínios no Período")
     st.dataframe(
-        df_consolidado,
-        use_container_width=True,
+        df_consolidado, use_container_width=True,
         column_config={
             'CONDOMANIO': st.column_config.NumberColumn('ID', format='%d'),
             'Condomínio': st.column_config.TextColumn('Condomínio'),
@@ -655,7 +668,6 @@ def render_inadimplencia_condominios():
         },
     )
 
-    # ---------- EXPORTAÇÃO ----------
     st.markdown("---")
     st.markdown("### 📎 Exportar")
     output = io.BytesIO()
