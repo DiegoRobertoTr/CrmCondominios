@@ -3,6 +3,7 @@
 # ✅ Atualizado com módulo de Visitas Vendedoras
 # ✅ Adicionado módulo Informações Condomínios
 # ✅ Adicionado módulo Vendas por Vendedor - Condomínios
+# ✅ Adicionado módulo Inadimplência Condomínios
 import streamlit as st
 from modules import auth, cadastro, followup, agendamentos, leads_eventos, pendencias
 from modules import vendas_vendedor_condominios
@@ -285,6 +286,7 @@ except ImportError:
             "Admin Embaixadores", "Admin Técnicos", "Admin PaP", "Admin Revendas",
             "Admin Funcionários", "Condomínios", "Informações Condomínios",
             "Relatórios Condomínios", "Prospecção Condomínios",
+            "Inadimplência Condomínios",
             "Acompanhamento Técnicos", "Relatórios",
             "Roteiro de Vendas", "Endereços Bloqueados",
             "Marketing Condomínios", "Leads & Eventos",
@@ -319,11 +321,13 @@ except ImportError:
             "Roteiro de Vendas",
             "Admin Embaixadores", "Admin PaP", "Admin Revendas",
             "Relatórios", "Relatórios Condomínios", "Prospecção Condomínios",
+            "Inadimplência Condomínios",
             "Marketing Condomínios", "Leads & Eventos",
             "Visitas Vendedoras"
         ],
         "diretoria": [
             "Relatórios Condomínios", "Prospecção Condomínios",
+            "Inadimplência Condomínios",
             "Visitas Vendedoras",
             "Vendas por Vendedor - Condomínios"
         ],
@@ -335,6 +339,7 @@ if perfil == "admin":
     extras_admin = [
         "Admin Funcionários", "Condomínios", "Informações Condomínios", 
         "Relatórios Condomínios", "Prospecção Condomínios", "Marketing Condomínios",
+        "Inadimplência Condomínios",
         "Visitas Vendedoras", "Vendas por Vendedor - Condomínios"
     ]
     for mod in extras_admin:
@@ -409,6 +414,10 @@ try:
     elif modulo == "Prospecção Condomínios" and perfil in ["admin", "supervisao_n3", "diretoria"]:
         from modules.prospeccao_condominios import render_prospeccao_condominios
         render_prospeccao_condominios()
+
+    elif modulo == "Inadimplência Condomínios" and perfil in ["admin", "supervisao_n3", "diretoria"]:
+        from modules.inadimplencia_condominios import render_inadimplencia_condominios
+        render_inadimplencia_condominios()
         
     elif modulo == "Vendas por Vendedor - Condomínios" and perfil in ["admin", "diretoria"]:
         from modules.vendas_vendedor_condominios import render_vendas_vendedor_condominios
