@@ -5,6 +5,7 @@ Configuração central de permissões por perfil
 ✅ Inclui módulo de Visitas Vendedoras
 ✅ Inclui módulo de Informações Condomínios
 ✅ Inclui módulo de Vendas por Vendedor - Condomínios
+✅ Inclui módulo de Inadimplência Condomínios
 """
 
 PERMISSOES_POR_PERFIL = {
@@ -19,10 +20,11 @@ PERMISSOES_POR_PERFIL = {
         "Condomínios",  # Cadastro base e importação IXC
         "Informações Condomínios",  # Dashboard, importação e edição de informações detalhadas
         "Relatórios Condomínios", "Prospecção Condomínios",
+        "Inadimplência Condomínios",  # <-- NOVO
         "Marketing Condomínios",
         "Leads & Eventos",
         "Visitas Vendedoras",
-        "Vendas por Vendedor - Condomínios"  # <-- NOVO
+        "Vendas por Vendedor - Condomínios"
     ],
     
     "recepcao": [
@@ -63,6 +65,7 @@ PERMISSOES_POR_PERFIL = {
         "Roteiro de Vendas",
         "Admin Embaixadores", "Admin PaP", "Admin Revendas",
         "Relatórios", "Relatórios Condomínios", "Prospecção Condomínios",
+        "Inadimplência Condomínios",  # <-- NOVO
         "Marketing Condomínios",
         "Leads & Eventos",
         "Visitas Vendedoras"
@@ -72,8 +75,9 @@ PERMISSOES_POR_PERFIL = {
     "diretoria": [
         "Relatórios Condomínios", 
         "Prospecção Condomínios",
+        "Inadimplência Condomínios",  # <-- NOVO
         "Visitas Vendedoras",
-        "Vendas por Vendedor - Condomínios"  # <-- NOVO
+        "Vendas por Vendedor - Condomínios"
     ],
     
     # --- Parceiros Externos ---
@@ -165,6 +169,15 @@ def get_perfis_vendas_vendedor_condominios():
         list: Lista de perfis com acesso ao módulo
     """
     return ["admin", "diretoria"]
+
+def get_perfis_inadimplencia_condominios():
+    """
+    Retorna perfis que podem acessar o módulo de Inadimplência Condomínios
+    
+    Returns:
+        list: Lista de perfis com acesso ao módulo
+    """
+    return ["admin", "supervisao_n3", "diretoria"]
 
 def get_perfis_visitas_vendedoras():
     """
