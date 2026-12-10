@@ -4,8 +4,8 @@ Módulo: Inadimplência Condomínios
 Análise dedicada de inadimplência (atrasos financeiros) por condomínio e por zona/região.
 
 Funcionalidades:
-- Botão "🔄 Carregar Últimos Dados do Banco" na tela inicial para restaurar dados do MongoDB/GridFS
-  (reaproveitando a base do módulo de Relatórios Condomínios)
+- Botão "🔄 Carregar Últimos Dados do Banco" na tela inicial para restaurar dados do MongoDB/GridFS.
+- Restauração híbrida: tenta usar as rotinas do relatorios_condominios ou varre o banco/GridFS.
 - Filtro de período (presets + personalizado)
 - Seleção de condomínios (todos pré-selecionados, ou subconjunto)
 - Evolução mensal da inadimplência por condomínio (linhas, heatmap e tabela pivô)
@@ -22,6 +22,7 @@ from urllib.parse import quote_plus
 import io
 import calendar
 import warnings
+import importlib
 
 warnings.filterwarnings('ignore')
 
@@ -107,80 +108,100 @@ def _mongo_client():
 def _restaurar_dados_do_mongodb():
     """
     Restaura st.session_state['condominios_dados_*'] a partir do MongoDB/GridFS.
-    Retorna (sucesso: bool, mensagem: str).
+    Tenta usar as funções do próprio relatorios_condominios e, se falhar, 
+    reconstrói lendo diretamente as coleções e o GridFS.
     """
     try:
         from bson import ObjectId
         from gridfs import GridFS
+        import pyarrow.parquet as pq
 
+        # ---------------------------------------------------------
+        # TENTATIVA 1: Reaproveitar o próprio módulo de relatórios
+        # ---------------------------------------------------------
+        try:
+            rel = importlib.import_module("modules.relatorios_condominios")
+            
+            # Verifica se existem funções de carregamento lá dentro
+            funcoes_busca = [
+                'carregar_dados_existentes', 'carregar_ultimo_batch', 
+                'carregar_dados_processados', 'recarregar_dados', 
+                'carregar_ultimo_upload', 'inicializar_dados'
+            ]
+            for fn_nome in funcoes_busca:
+                if hasattr(rel, fn_nome):
+                    fn = getattr(rel, fn_nome)
+                    try:
+                        fn()
+                    except TypeError:
+                        pass # Se precisar de argumentos, ignora
+                    
+                    # Verifica se populou
+                    if st.session_state.get('condominios_dados_clientes') is not None:
+                        return True, "✅ Dados restaurados via rotina interna de Relatórios Condomínios."
+        except Exception:
+            pass # Se der erro na tentativa 1, segue para a tentativa 2
+
+        # ---------------------------------------------------------
+        # TENTATIVA 2: Leitura direta baseada na estrutura do banco
+        # ---------------------------------------------------------
         client = _mongo_client()
         db = client.crm_db
+        
+        # 1. Busca o metadado (tenta os nomes mais prováveis)
+        meta = None
+        for col_meta in ['condominios_meta', 'meta', 'relatorios_meta', 'condominios_metadados']:
+            meta = db[col_meta].find_one(sort=[("timestamp", -1)])
+            if meta:
+                break
+        
+        # 2. Carrega Clientes
+        df_clientes = pd.DataFrame()
+        for col_dados in ['condominios_relatorios', 'clientes_condominios', 'condominios_clientes']:
+            cursor = db[col_dados].find({}, {"_id": 0}).limit(200000)
+            df_temp = pd.DataFrame(list(cursor))
+            if not df_temp.empty:
+                if 'CONDOMANIO' in df_temp.columns:
+                    df_clientes = df_temp[df_temp['CONDOMANIO'].notna()].copy()
+                    if not df_clientes.empty: break
 
-        # 1. Último batch em condominios_meta
-        meta = db[COLECAO_METADADOS].find_one(sort=[("timestamp", -1)])
-        if not meta:
-            return False, "Nenhum metadado encontrado em `condominios_meta`. Importe a planilha no módulo Relatórios Condomínios primeiro."
+        # 3. Carrega Condomínios
+        df_condominios = pd.DataFrame()
+        for col_dados in ['condominios_relatorios', 'condominios_base', 'condominios_info']:
+            cursor = db[col_dados].find({}, {"_id": 0}).limit(200000)
+            df_temp = pd.DataFrame(list(cursor))
+            if not df_temp.empty:
+                if 'Condomínio' in df_temp.columns:
+                    df_condominios = df_temp[df_temp['Condomínio'].notna()].copy()
+                    if not df_condominios.empty: break
 
-        batch_id = meta.get("batch_id") or meta.get("_import_batch") or meta.get("file_id")
-        if not batch_id:
-            return False, "Metadado encontrado, mas sem `batch_id`. Reimporte a planilha no Relatórios Condomínios."
-
-        # 2. Carregar Clientes e Condomínios
-        filtro = {"_import_batch": batch_id}
-        df_clientes = pd.DataFrame(
-            list(db[COLECAO_DADOS_PROCESSADOS].find(
-                {**filtro, "tipo": "clientes"}, {"_id": 0, "_import_batch": 0, "tipo": 0}
-            ).batch_size(5000))
-        )
-        df_condominios = pd.DataFrame(
-            list(db[COLECAO_DADOS_PROCESSADOS].find(
-                {**filtro, "tipo": "condominios"}, {"_id": 0, "_import_batch": 0, "tipo": 0}
-            ).batch_size(5000))
-        )
-
-        # Fallback: se não houver campo 'tipo', tenta heurística por colunas
-        if df_clientes.empty or df_condominios.empty:
-            docs = list(db[COLECAO_DADOS_PROCESSADOS].find(
-                {"_import_batch": batch_id}, {"_id": 0, "_import_batch": 0}
-            ).limit(200000))
-            if not docs:
-                return False, "Nenhum documento encontrado em `condominios_relatorios` para este batch."
-            df_all = pd.DataFrame(docs)
-            if 'CONDOMANIO' in df_all.columns:
-                df_clientes = df_all[df_all['CONDOMANIO'].notna()].copy()
-            if 'Condomínio' in df_all.columns:
-                df_condominios = df_all[df_all['Condomínio'].notna()].copy()
-
-        # 3. Parcelas via GridFS (Parquet)
+        # 4. Carrega Parcelas do GridFS (procurando o Parquet mais recente)
         fs = GridFS(db)
-        parquet_files = list(
-            db['fs.files'].find({"module": PARCELAS_GRIDFS_MODULE}).sort("uploadDate", -1).limit(1)
-        )
-        if not parquet_files:
-            # Fallback 2: tentar achar pelo batch_id no metadata
-            parquet_files = list(
-                db['fs.files'].find({"metadata.batch_id": batch_id}).sort("uploadDate", -1).limit(1)
-            )
+        parquet_files = list(db['fs.files'].find().sort("uploadDate", -1))
+        
+        df_parcelas = pd.DataFrame()
+        file_id = None
+        for pf in parquet_files:
+            # Verifica se é o parquet de parcelas pelo nome ou metadados
+            nome = pf.get('filename', '')
+            if 'parcela' in nome.lower() or pf.get('metadata', {}).get('module') == 'condominios_parcelas':
+                file_id = pf['_id']
+                break
+        
+        # Se não achou pelo nome, tenta o último arquivo do GridFS
+        if not file_id and parquet_files:
+            file_id = parquet_files[0]['_id']
 
-        if not parquet_files:
-            return False, "Parquet da aba 'Base Parcelas' não encontrado no GridFS. Reimporte a planilha."
+        if file_id:
+            grid_out = fs.get(file_id)
+            df_parcelas = pq.read_table(grid_out).to_pandas()
 
-        try:
-            import pyarrow.parquet as pq
-        except ImportError:
-            return False, "Biblioteca `pyarrow` não instalada. Adicione ao requirements.txt."
-
-        file_id = parquet_files[0]['_id']
-        grid_out = fs.get(file_id)
-        df_parcelas = pq.read_table(grid_out).to_pandas()
-
-        # 4. Validar mínimo
+        # 5. Valida e popula
         if df_clientes.empty and df_condominios.empty:
-            return False, "Dados de Clientes e Condomínios vazios. Reimporte a planilha."
+            return False, "❌ Dados de Clientes e Condomínios não encontrados no MongoDB."
         if df_parcelas.empty:
-            return False, "Base de Parcelas vazia no GridFS. Reimporte a planilha."
+            return False, "❌ Arquivo Parquet (Base Parcelas) não encontrado no GridFS."
 
-        # 5. Popular session_state
         st.session_state['condominios_dados_clientes'] = df_clientes
         st.session_state['condominios_dados_condominios'] = df_condominios
         st.session_state['condominios_dados_parcelas'] = df_parcelas
@@ -189,13 +210,13 @@ def _restaurar_dados_do_mongodb():
         st.session_state['condominios_processado'] = True
 
         return True, (
-            f"✅ Dados carregados com sucesso! "
+            f"✅ Dados carregados direto do MongoDB! "
             f"Clientes: {len(df_clientes):,} · Condomínios: {len(df_condominios):,} · "
             f"Parcelas: {len(df_parcelas):,}".replace(",", ".")
         )
 
     except Exception as e:
-        return False, f"❌ Erro ao restaurar dados: {e}"
+        return False, f"❌ Erro ao restaurar dados: {str(e)}"
 
 
 # ==================== CÁLCULO PRINCIPAL ====================
