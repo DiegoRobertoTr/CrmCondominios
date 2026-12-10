@@ -3,11 +3,14 @@ Módulo: Inadimplência Condomínios
 ==================================
 Análise dedicada de inadimplência (atrasos financeiros) por condomínio e por zona/região.
 
-Novidades desta versão:
-- Botão "🔄 Carregar Últimos Dados" na tela inicial
-  → restaura condominios_dados_* a partir do MongoDB/GridFS
-    (mesma base usada em Relatórios Condomínios)
-- Fallback em camadas para compatibilidade com o relatorios_condominios
+Funcionalidades:
+- Botão "🔄 Carregar Últimos Dados do Banco" na tela inicial para restaurar dados do MongoDB/GridFS
+  (reaproveitando a base do módulo de Relatórios Condomínios)
+- Filtro de período (presets + personalizado)
+- Seleção de condomínios (todos pré-selecionados, ou subconjunto)
+- Evolução mensal da inadimplência por condomínio (linhas, heatmap e tabela pivô)
+- Evolução por zona/região no mesmo período
+- KPIs, rankings e exportação Excel
 """
 import streamlit as st
 import pandas as pd
@@ -123,7 +126,6 @@ def _restaurar_dados_do_mongodb():
             return False, "Metadado encontrado, mas sem `batch_id`. Reimporte a planilha no Relatórios Condomínios."
 
         # 2. Carregar Clientes e Condomínios
-        #    (a coleção condominios_relatorios guarda documentos com campo 'tipo')
         filtro = {"_import_batch": batch_id}
         df_clientes = pd.DataFrame(
             list(db[COLECAO_DADOS_PROCESSADOS].find(
