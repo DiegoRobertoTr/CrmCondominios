@@ -4,10 +4,10 @@ Módulo: Inadimplência Condomínios
 Análise dedicada de inadimplência (atrasos financeiros) por condomínio e por zona/região.
 
 Funcionalidades:
+- Filtro inteligente: selecione a visão por Condomínio, Bairro ou Zona/Região
 - Botão "🔄 Carregar Últimos Dados do Banco" na tela inicial para restaurar dados do MongoDB/GridFS.
-- Restauração híbrida: tenta usar as rotinas do relatorios_condominios ou varre o banco/GridFS.
 - Filtro de período (presets + personalizado)
-- Seleção de condomínios (todos pré-selecionados, ou subconjunto)
+- Seleção dinâmica (todos pré-selecionados, ou subconjunto)
 - Evolução mensal da inadimplência por condomínio (linhas, heatmap e tabela pivô)
 - Evolução por zona/região no mesmo período
 - KPIs, rankings e exportação Excel
@@ -91,7 +91,6 @@ def _dataframe_disponivel() -> bool:
 # ==================== RESTAURAÇÃO DE DADOS ====================
 
 def _mongo_client():
-    """Conexão MongoDB usando os mesmos secrets do auth.py."""
     from pymongo import MongoClient
     try:
         u = st.secrets["mongo"]["MONGO_USERNAME"]
@@ -106,89 +105,61 @@ def _mongo_client():
 
 
 def _restaurar_dados_do_mongodb():
-    """
-    Restaura st.session_state['condominios_dados_*'] a partir do MongoDB/GridFS.
-    Tenta usar as funções do próprio relatorios_condominios e, se falhar, 
-    reconstrói lendo diretamente as coleções e o GridFS.
-    """
     try:
         from bson import ObjectId
         from gridfs import GridFS
         import pyarrow.parquet as pq
 
-        # ---------------------------------------------------------
-        # TENTATIVA 1: Reaproveitar o próprio módulo de relatórios
-        # ---------------------------------------------------------
+        # TENTATIVA 1: Módulo de relatórios
         try:
             rel = importlib.import_module("modules.relatorios_condominios")
-            
-            # Verifica se existem funções de carregamento lá dentro
-            funcoes_busca = [
-                'carregar_dados_existentes', 'carregar_ultimo_batch', 
-                'carregar_dados_processados', 'recarregar_dados', 
-                'carregar_ultimo_upload', 'inicializar_dados'
-            ]
+            funcoes_busca = ['carregar_dados_existentes', 'carregar_ultimo_batch', 'carregar_dados_processados', 'recarregar_dados']
             for fn_nome in funcoes_busca:
                 if hasattr(rel, fn_nome):
                     fn = getattr(rel, fn_nome)
                     try:
                         fn()
                     except TypeError:
-                        pass # Se precisar de argumentos, ignora
-                    
-                    # Verifica se populou
+                        pass
                     if st.session_state.get('condominios_dados_clientes') is not None:
                         return True, "✅ Dados restaurados via rotina interna de Relatórios Condomínios."
         except Exception:
-            pass # Se der erro na tentativa 1, segue para a tentativa 2
+            pass
 
-        # ---------------------------------------------------------
-        # TENTATIVA 2: Leitura direta baseada na estrutura do banco
-        # ---------------------------------------------------------
+        # TENTATIVA 2: Acesso direto
         client = _mongo_client()
         db = client.crm_db
         
-        # 1. Busca o metadado (tenta os nomes mais prováveis)
         meta = None
         for col_meta in ['condominios_meta', 'meta', 'relatorios_meta', 'condominios_metadados']:
             meta = db[col_meta].find_one(sort=[("timestamp", -1)])
-            if meta:
-                break
+            if meta: break
         
-        # 2. Carrega Clientes
         df_clientes = pd.DataFrame()
         for col_dados in ['condominios_relatorios', 'clientes_condominios', 'condominios_clientes']:
             cursor = db[col_dados].find({}, {"_id": 0}).limit(200000)
             df_temp = pd.DataFrame(list(cursor))
-            if not df_temp.empty:
-                if 'CONDOMANIO' in df_temp.columns:
-                    df_clientes = df_temp[df_temp['CONDOMANIO'].notna()].copy()
-                    if not df_clientes.empty: break
+            if not df_temp.empty and 'CONDOMANIO' in df_temp.columns:
+                df_clientes = df_temp[df_temp['CONDOMANIO'].notna()].copy()
+                if not df_clientes.empty: break
 
-        # 3. Carrega Condomínios
         df_condominios = pd.DataFrame()
         for col_dados in ['condominios_relatorios', 'condominios_base', 'condominios_info']:
             cursor = db[col_dados].find({}, {"_id": 0}).limit(200000)
             df_temp = pd.DataFrame(list(cursor))
-            if not df_temp.empty:
-                if 'Condomínio' in df_temp.columns:
-                    df_condominios = df_temp[df_temp['Condomínio'].notna()].copy()
-                    if not df_condominios.empty: break
+            if not df_temp.empty and 'Condomínio' in df_temp.columns:
+                df_condominios = df_temp[df_temp['Condomínio'].notna()].copy()
+                if not df_condominios.empty: break
 
-        # 4. Carrega Parcelas do GridFS (procurando o Parquet mais recente)
         fs = GridFS(db)
         parquet_files = list(db['fs.files'].find().sort("uploadDate", -1))
-        
         df_parcelas = pd.DataFrame()
         file_id = None
         for pf in parquet_files:
-            # Verifica se é o parquet de parcelas pelo nome ou metadados
             nome = pf.get('filename', '')
             if 'parcela' in nome.lower() or pf.get('metadata', {}).get('module') == 'condominios_parcelas':
                 file_id = pf['_id']
                 break
-        
-        # Se não achou pelo nome, tenta o último arquivo do GridFS
         if not file_id and parquet_files:
             file_id = parquet_files[0]['_id']
 
@@ -196,7 +167,6 @@ def _restaurar_dados_do_mongodb():
             grid_out = fs.get(file_id)
             df_parcelas = pq.read_table(grid_out).to_pandas()
 
-        # 5. Valida e popula
         if df_clientes.empty and df_condominios.empty:
             return False, "❌ Dados de Clientes e Condomínios não encontrados no MongoDB."
         if df_parcelas.empty:
@@ -457,36 +427,90 @@ def render_inadimplencia_condominios():
         f"⏱️ Atraso mínimo: **{dias_atraso_minimo} dias**"
     )
 
-    st.markdown("### 🏢 Condomínios")
-    cond_sorted = df_condominios.sort_values('Condomínio')
-    mapa_nome_id = dict(zip(cond_sorted['Condomínio'].astype(str), cond_sorted['ID'].astype(int)))
-    todos_nomes = list(mapa_nome_id.keys())
-
-    col_s1, col_s2, col_s3 = st.columns([3, 1, 1])
-    with col_s1:
-        nomes_selecionados = st.multiselect(
-            "Selecione os condomínios (todos vêm pré-selecionados):",
-            options=todos_nomes, default=todos_nomes,
-            key="inad_condominios_selecionados",
-            help="Remova itens para focar em condomínios específicos."
+    # ==========================================
+    # FILTRO INTELIGENTE (Condomínio / Bairro / Zona)
+    # ==========================================
+    st.markdown("### 🏢 Seleção de Escopo")
+    
+    col_v1, col_v2 = st.columns([1, 2])
+    with col_v1:
+        tipo_filtro = st.radio(
+            "Filtrar por:",
+            options=["Condomínio", "Bairro", "Zona/Região"],
+            horizontal=True,
+            key="inad_tipo_filtro"
         )
-    with col_s2:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("✅ Todos", key="inad_btn_todos", use_container_width=True):
-            st.session_state["inad_condominios_selecionados"] = todos_nomes
+    
+    # Verifica se as colunas existem na base, se não, usa fallback
+    col_bairro = 'Bairro' if 'Bairro' in df_condominios.columns else ('BAIRRO' if 'BAIRRO' in df_condominios.columns else None)
+    col_regiao = 'Região' if 'Região' in df_condominios.columns else ('Zona' if 'Zona' in df_condominios.columns else None)
+
+    with col_v2:
+        if tipo_filtro == "Condomínio":
+            cond_sorted = df_condominios.sort_values('Condomínio')
+            todos_escopos = list(cond_sorted['Condomínio'].astype(str).unique())
+            label_multiselect = "Selecione os condomínios (todos pré-selecionados):"
+        elif tipo_filtro == "Bairro" and col_bairro:
+            todos_escopos = sorted(df_condominios[col_bairro].dropna().astype(str).unique().tolist())
+            label_multiselect = "Selecione os bairros (todos pré-selecionados):"
+        elif tipo_filtro == "Zona/Região" and col_regiao:
+            todos_escopos = sorted(df_condominios[col_regiao].dropna().astype(str).unique().tolist())
+            label_multiselect = "Selecione as zonas/regiões (todas pré-selecionadas):"
+        else:
+            st.warning(f"⚠️ A coluna de {tipo_filtro} não foi encontrada na base de condomínios.")
+            todos_escopos = []
+            label_multiselect = "Nenhuma opção disponível"
+
+        # Se mudou o tipo de filtro, reseta a seleção anterior
+        chave_multiselect = f"inad_escopo_{tipo_filtro.lower().replace('/', '_')}"
+        if chave_multiselect not in st.session_state:
+            st.session_state[chave_multiselect] = todos_escopos
+
+        # Garante que se os dados mudarem, os selecionados não fiquem "órfãos"
+        selecionados = [s for s in st.session_state[chave_multiselect] if s in todos_escopos]
+        
+        escopos_selecionados = st.multiselect(
+            label_multiselect,
+            options=todos_escopos, 
+            default=selecionados,
+            key=chave_multiselect
+        )
+        
+        # Atualiza o session_state para persistir a escolha
+        st.session_state[chave_multiselect] = escopos_selecionados
+
+    col_btn1, col_btn2 = st.columns(2)
+    with col_btn1:
+        if st.button("✅ Selecionar Todos", use_container_width=True):
+            st.session_state[chave_multiselect] = todos_escopos
             st.rerun()
-    with col_s3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🗑️ Limpar", key="inad_btn_limpar", use_container_width=True):
-            st.session_state["inad_condominios_selecionados"] = []
+    with col_btn2:
+        if st.button("🗑️ Limpar Seleção", use_container_width=True):
+            st.session_state[chave_multiselect] = []
             st.rerun()
 
-    if not nomes_selecionados:
-        st.warning("⚠️ Selecione ao menos um condomínio.")
+    if not escopos_selecionados:
+        st.warning(f"⚠️ Selecione ao menos um item em {tipo_filtro}.")
         return
 
-    ids_selecionados = tuple(sorted({mapa_nome_id[n] for n in nomes_selecionados}))
+    # Converte os selecionados para lista de IDs de condomínios
+    if tipo_filtro == "Condomínio":
+        mapa_nome_id = dict(zip(df_condominios['Condomínio'].astype(str), df_condominios['ID'].astype(int)))
+        ids_selecionados = tuple(sorted({mapa_nome_id[n] for n in escopos_selecionados}))
+    elif tipo_filtro == "Bairro" and col_bairro:
+        df_sel = df_condominios[df_condominios[col_bairro].astype(str).isin(escopos_selecionados)]
+        ids_selecionados = tuple(sorted(df_sel['ID'].astype(int).unique()))
+    elif tipo_filtro == "Zona/Região" and col_regiao:
+        df_sel = df_condominios[df_condominios[col_regiao].astype(str).isin(escopos_selecionados)]
+        ids_selecionados = tuple(sorted(df_sel['ID'].astype(int).unique()))
+    else:
+        ids_selecionados = tuple()
 
+    if not ids_selecionados:
+        st.warning("⚠️ Nenhum condomínio encontrado com os filtros selecionados.")
+        return
+
+    # ---------- CÁLCULO ----------
     with st.spinner("🔄 Calculando evolução da inadimplência..."):
         df_evolutivo, df_consolidado, df_regiao = _calcular_inadimplencia_evolutiva(
             _clientes_hash=id(df_clientes),
