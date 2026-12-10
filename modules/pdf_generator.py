@@ -97,6 +97,7 @@ PLANOS = [
     "600MB: 109,99",
     "600MB + Disney + Premiere: 149,98",
     "600MB: 69,99",
+    "600MB: 79,99 - grátis nos 3 primeiros meses após a ativação",
     "600MB: 89,99",
     "800MB: 99,99 - com a primeira parcela somente em Fevereiro de 2027",
     "800MB: 99,99 + Globoplay Premium (R$39,99)- com a primeira parcela da Internet somente em Fevereiro de 2027",
