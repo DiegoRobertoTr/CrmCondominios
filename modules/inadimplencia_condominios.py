@@ -441,9 +441,12 @@ def render_inadimplencia_condominios():
             key="inad_tipo_filtro"
         )
     
-    # Verifica se as colunas existem na base, se não, usa fallback
     col_bairro = 'Bairro' if 'Bairro' in df_condominios.columns else ('BAIRRO' if 'BAIRRO' in df_condominios.columns else None)
     col_regiao = 'Região' if 'Região' in df_condominios.columns else ('Zona' if 'Zona' in df_condominios.columns else None)
+
+    # Chaves separadas para controle de estado (evita erro do Streamlit)
+    key_opcoes = "inad_escopo_opcoes"
+    key_selecao = "inad_escopo_selecionados"
 
     with col_v2:
         if tipo_filtro == "Condomínio":
@@ -461,32 +464,25 @@ def render_inadimplencia_condominios():
             todos_escopos = []
             label_multiselect = "Nenhuma opção disponível"
 
-        # Se mudou o tipo de filtro, reseta a seleção anterior
-        chave_multiselect = f"inad_escopo_{tipo_filtro.lower().replace('/', '_')}"
-        if chave_multiselect not in st.session_state:
-            st.session_state[chave_multiselect] = todos_escopos
+        # Se mudou o tipo de filtro (as opções mudaram), reinicia a seleção
+        if st.session_state.get(key_opcoes) != todos_escopos:
+            st.session_state[key_selecao] = todos_escopos
+            st.session_state[key_opcoes] = todos_escopos
 
-        # Garante que se os dados mudarem, os selecionados não fiquem "órfãos"
-        selecionados = [s for s in st.session_state[chave_multiselect] if s in todos_escopos]
-        
         escopos_selecionados = st.multiselect(
             label_multiselect,
             options=todos_escopos, 
-            default=selecionados,
-            key=chave_multiselect
+            key=key_selecao
         )
-        
-        # Atualiza o session_state para persistir a escolha
-        st.session_state[chave_multiselect] = escopos_selecionados
 
     col_btn1, col_btn2 = st.columns(2)
     with col_btn1:
         if st.button("✅ Selecionar Todos", use_container_width=True):
-            st.session_state[chave_multiselect] = todos_escopos
+            st.session_state[key_selecao] = todos_escopos
             st.rerun()
     with col_btn2:
         if st.button("🗑️ Limpar Seleção", use_container_width=True):
-            st.session_state[chave_multiselect] = []
+            st.session_state[key_selecao] = []
             st.rerun()
 
     if not escopos_selecionados:
