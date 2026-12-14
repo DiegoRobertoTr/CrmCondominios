@@ -4,6 +4,7 @@
 # ✅ Adicionado módulo Informações Condomínios
 # ✅ Adicionado módulo Vendas por Vendedor - Condomínios
 # ✅ Adicionado módulo Inadimplência Condomínios
+# ✅ Adicionado módulo Análise Cancelamentos por Região (exclusivo admin)
 import streamlit as st
 from modules import auth, cadastro, followup, agendamentos, leads_eventos, pendencias
 from modules import vendas_vendedor_condominios
@@ -104,17 +105,17 @@ if query_params.get("page") == ["satisfacao"]:
     id_cliente = query_params.get("id", [""])[0]
     tipo = query_params.get("tipo", [""])[0]
     os_id = query_params.get("os", [""])[0]
-    
+
     link_base = "https://forms.gle/DNburCnrLyLgYcweA"
     params = {}
     if id_cliente: params["id"] = id_cliente
     if tipo: params["tipo"] = tipo
     if os_id: params["os"] = os_id
-    
+
     redirect_url = link_base
     if params:
         redirect_url += "?" + urlencode(params)
-        
+
     st.markdown(f'''
     <meta http-equiv="refresh" content="0;url={redirect_url}" />
     Redirecionando para pesquisa de satisfação...
@@ -154,7 +155,7 @@ def get_usuarios_collection():
         username = st.secrets.get("MONGO_USERNAME", "")
         password = st.secrets.get("MONGO_PASSWORD", "")
         cluster_url = st.secrets.get("MONGO_CLUSTER_URL", "cluster0.6eywlbl.mongodb.net")
-    
+
     u = urllib.parse.quote_plus(username)
     p = urllib.parse.quote_plus(password)
     uri = f"mongodb+srv://{u}:{p}@{cluster_url}/?retryWrites=true&w=majority&appName=Cluster0"
@@ -198,7 +199,7 @@ if not st.session_state["logado"]:
         # ✅ Usa a nova função de validação do auth.py
         from modules.auth import validar_token
         usuario = validar_token(token)
-        
+
         if usuario:
             perfil = usuario["perfil"]
             st.session_state.update({
@@ -206,7 +207,7 @@ if not st.session_state["logado"]:
                 "perfil": perfil,
                 "nome_usuario": usuario["nome_exibicao"]
             })
-            
+
             if perfil == "embaixador":
                 st.session_state["codigo_embaixador"] = usuario.get("codigo_embaixador")
             elif perfil == "tecnico":
@@ -215,7 +216,7 @@ if not st.session_state["logado"]:
                 st.session_state["codigo_revenda"] = usuario.get("codigo_revenda")
             elif perfil == "vendedora":
                 st.session_state["nome_vendedora"] = usuario.get("nome_exibicao")
-            
+
             st.toast("✅ Sessão restaurada automaticamente.", icon="🔓")
             st.rerun()
         else:
@@ -243,7 +244,7 @@ perfil = st.session_state["perfil"]
 try:
     from modules.permissoes import get_perfis_pendencias
     perfis_pendencias = get_perfis_pendencias()
-    
+
     if perfil in perfis_pendencias:
         pendencias_coll = clientes_collection.database.pendencias
         count_pendencias = pendencias_coll.count_documents({
@@ -287,6 +288,7 @@ except ImportError:
             "Admin Funcionários", "Condomínios", "Informações Condomínios",
             "Relatórios Condomínios", "Prospecção Condomínios",
             "Inadimplência Condomínios",
+            "🗺️ Análise Cancelamentos por Região",
             "Acompanhamento Técnicos", "Relatórios",
             "Roteiro de Vendas", "Endereços Bloqueados",
             "Marketing Condomínios", "Leads & Eventos",
@@ -337,9 +339,10 @@ except ImportError:
 # Adiciona módulos extras para admin
 if perfil == "admin":
     extras_admin = [
-        "Admin Funcionários", "Condomínios", "Informações Condomínios", 
+        "Admin Funcionários", "Condomínios", "Informações Condomínios",
         "Relatórios Condomínios", "Prospecção Condomínios", "Marketing Condomínios",
         "Inadimplência Condomínios",
+        "🗺️ Análise Cancelamentos por Região",
         "Visitas Vendedoras", "Vendas por Vendedor - Condomínios"
     ]
     for mod in extras_admin:
@@ -377,40 +380,40 @@ with col2:
 try:
     if modulo == "Cadastro":
         cadastro.render_cadastro(clientes_collection)
-        
+
     elif modulo == "Follow-up":
         followup.render_followup(clientes_collection)
-        
+
     elif modulo == "Agendamentos":
         agendamentos.render_agendamentos(clientes_collection)
-        
+
     elif modulo == "Pendências":
         pendencias.render_pendencias(clientes_collection)
-        
+
     elif modulo == "Marketing Condomínios" and perfil in ["admin", "supervisao_n1", "supervisao_n2", "supervisao_n3"]:
         from modules import admin_condominios_marketing
         admin_condominios_marketing.render_admin_marketing()
-        
+
     elif modulo == "Visitas Vendedoras":
         from modules.visitas_vendedoras import render_visitas_vendedoras
         render_visitas_vendedoras(clientes_collection)
-        
+
     elif modulo == "Relatórios" and perfil in ["admin", "supervisao_n3"]:
         from modules import relatorios
         relatorios.render_relatorios(clientes_collection)
-        
+
     elif modulo == "Condomínios" and perfil == "admin":
         from modules import condominios
         condominios.render_cadastro_condominio()
-    
+
     elif modulo == "Informações Condomínios" and perfil == "admin":
         from modules.informacoes_condominios import render_informacoes_condominios
         render_informacoes_condominios()
-        
+
     elif modulo == "Relatórios Condomínios" and perfil in ["admin", "supervisao_n3", "diretoria"]:
         from modules.relatorios_condominios import render_relatorios_condominios
         render_relatorios_condominios()
-        
+
     elif modulo == "Prospecção Condomínios" and perfil in ["admin", "supervisao_n3", "diretoria"]:
         from modules.prospeccao_condominios import render_prospeccao_condominios
         render_prospeccao_condominios()
@@ -418,71 +421,76 @@ try:
     elif modulo == "Inadimplência Condomínios" and perfil in ["admin", "supervisao_n3", "diretoria"]:
         from modules.inadimplencia_condominios import render_inadimplencia_condominios
         render_inadimplencia_condominios()
-        
+
+    # ✅ NOVO MÓDULO — acesso exclusivo admin
+    elif modulo == "🗺️ Análise Cancelamentos por Região" and perfil == "admin":
+        from modules.analise_cancelamentos_regiao import render_analise_cancelamentos_regiao
+        render_analise_cancelamentos_regiao()
+
     elif modulo == "Vendas por Vendedor - Condomínios" and perfil in ["admin", "diretoria"]:
         from modules.vendas_vendedor_condominios import render_vendas_vendedor_condominios
         render_vendas_vendedor_condominios()
-        
+
     elif modulo == "Painel Embaixador" and perfil == "embaixador":
         from modules import embaixador
         embaixador.render_embaixador(get_usuarios_collection(), clientes_collection)
-        
+
     elif modulo == "Painel Revenda" and perfil == "revenda":
         from modules import revenda
         revenda.render_revenda(get_usuarios_collection(), clientes_collection)
-        
+
     elif modulo == "Painel Técnico" and perfil == "tecnico":
         from modules import tecnico
         login_tecnico = st.session_state.get("login_tecnico", "")
         tecnico.render_tecnico(clientes_collection, login_tecnico)
-        
+
     elif modulo == "Admin Embaixadores" and perfil in ["admin", "supervisao_n2", "supervisao_n3"]:
         from modules import admin_embaixadores
         admin_embaixadores.render_admin_embaixadores(get_usuarios_collection(), clientes_collection)
-        
+
     elif modulo == "Admin Revendas" and perfil in ["admin", "supervisao_n2", "supervisao_n3"]:
         from modules import admin_revenda
         admin_revenda.render_admin_revenda(get_usuarios_collection(), clientes_collection)
-        
+
     elif modulo == "Admin Técnicos" and perfil == "admin":
         from modules import admin_tecnicos
         admin_tecnicos.render_admin_tecnicos(get_usuarios_collection())
-        
+
     elif modulo == "Admin PaP" and perfil in ["admin", "supervisao_n2", "supervisao_n3"]:
         from modules import pap_admin
         pap_admin.render_pap_admin(get_usuarios_collection(), clientes_collection)
-        
+
     elif modulo == "Admin Funcionários" and perfil == "admin":
         from modules import admin_funcionarios
         admin_funcionarios.render_admin_funcionarios(get_usuarios_collection())
-        
+
     elif modulo == "Cadastro Porta a Porta" and perfil == "pap":
         from modules import pap
         pap.render_pap(clientes_collection)
-        
+
     elif modulo == "Acompanhamento Técnicos" and perfil == "admin":
         from modules import acompanhamento_tecnicos
         acompanhamento_tecnicos.render_acompanhamento_tecnicos(clientes_collection, get_usuarios_collection())
-        
+
     elif modulo == "Roteiro de Vendas" and perfil in ["admin", "recepcao", "atendente_n1", "supervisao_n1", "supervisao_n2", "supervisao_n3"]:
         from modules import roteiro_vendas
         roteiro_vendas.render_roteiro_vendas(clientes_collection)
-        
+
     elif modulo == "Leads & Eventos":
         st.title("📋 Gestão de Leads & Eventos")
-        
+
         tab_cadastro, tab_agenda = st.tabs(["📝 Cadastro de Leads", "📅 Agenda & Lista"])
-        
+
         with tab_cadastro:
             leads_eventos.render_registro_lead()
-            
+
         with tab_agenda:
             leads_eventos.render_agenda_leads()
-            
+
     elif modulo == "Endereços Bloqueados" and perfil in ["admin", "recepcao", "atendente_n1"]:
         from modules import enderecos_bloqueados
         enderecos_bloqueados.render_enderecos_bloqueados(clientes_collection)
-        
+
     else:
         st.info("Selecione um módulo no menu lateral.")
 
