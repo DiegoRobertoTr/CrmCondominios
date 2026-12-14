@@ -90,6 +90,18 @@ def _dataframe_disponivel() -> bool:
     )
 
 
+def _limpar_condominios(df: pd.DataFrame) -> pd.DataFrame:
+    """Garante que a coluna ID seja numérica, inteira e sem NaN."""
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    if 'ID' in df.columns:
+        df['ID'] = pd.to_numeric(df['ID'], errors='coerce')
+        df = df[df['ID'].notna()].copy()
+        df['ID'] = df['ID'].astype(int)
+    return df
+
+
 # ==================== NORMALIZAÇÃO DE COLUNAS ====================
 
 def _normalizar_colunas_condominios(df: pd.DataFrame) -> pd.DataFrame:
@@ -312,6 +324,9 @@ def _restaurar_dados_do_mongodb():
         if df_parcelas.empty:
             return False, "❌ Arquivo Parquet (Base Parcelas) não encontrado no GridFS."
 
+        # Limpeza robusta
+        df_condominios = _limpar_condominios(df_condominios)
+
         st.session_state['condominios_dados_clientes'] = df_clientes
         st.session_state['condominios_dados_condominios'] = df_condominios
         st.session_state['condominios_dados_parcelas'] = df_parcelas
@@ -368,6 +383,9 @@ def _importar_excel(uploaded_file):
             return None, None, None, "❌ Aba Dados sem colunas 'CONDOMANIO' e/ou 'ID'."
         if 'ID' not in df_parcelas.columns or 'DATA DO VENCIMENTO' not in df_parcelas.columns or 'STATUS' not in df_parcelas.columns:
             return None, None, None, "❌ Aba Base Parcelas sem colunas 'ID', 'DATA DO VENCIMENTO' e/ou 'STATUS'."
+
+        # Limpeza robusta
+        df_condominios = _limpar_condominios(df_condominios)
 
         return df_clientes, df_condominios, df_parcelas, None
 
@@ -486,7 +504,6 @@ def _calcular_inadimplencia_evolutiva(
 
         agg['clientes_ativos_base'] = agg['CONDOMANIO'].map(total_ativos_por_cond).fillna(0).astype(int)
 
-        # Clientes desativados com parcela "A receber" vencida até fim_mes
         clientes_desativados_com_parcela = (
             parcelas_areceber[
                 (parcelas_areceber[col_venc] <= fim_mes)
@@ -626,7 +643,7 @@ def render_inadimplencia_condominios():
 
     # ---------- DADOS DISPONÍVEIS ----------
     df_clientes = st.session_state['condominios_dados_clientes']
-    df_condominios = st.session_state['condominios_dados_condominios']
+    df_condominios = _limpar_condominios(st.session_state['condominios_dados_condominios'])
 
     if df_condominios is None or df_condominios.empty or 'ID' not in df_condominios.columns:
         st.error("❌ Base de condomínios inválida ou vazia.")
@@ -733,8 +750,8 @@ def render_inadimplencia_condominios():
         return
 
     if tipo_filtro == "Condomínio":
-        mapa_nome_id = dict(zip(df_condominios['Condomínio'].astype(str), df_condominios['ID'].astype(int)))
-        ids_selecionados = tuple(sorted({mapa_nome_id[n] for n in escopos_selecionados}))
+        mapa_nome_id = dict(zip(df_condominios['Condomínio'].astype(str), df_condominios['ID']))
+        ids_selecionados = tuple(sorted({mapa_nome_id[n] for n in escopos_selecionados if n in mapa_nome_id}))
     elif tipo_filtro == "Bairro" and col_bairro:
         df_sel = df_condominios[df_condominios[col_bairro].astype(str).isin(escopos_selecionados)]
         ids_selecionados = tuple(sorted(df_sel['ID'].astype(int).unique()))
