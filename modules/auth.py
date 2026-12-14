@@ -9,6 +9,30 @@ import streamlit.components.v1 as components
 from streamlit_js_eval import streamlit_js_eval
 
 # ============================================================================
+# 🛡️ CONTROLE DE ACESSO — MÓDULOS EXCLUSIVOS ADMIN
+# ============================================================================
+
+MODULOS_EXCLUSIVOS_ADMIN = {
+    "🗺️ Análise Cancelamentos por Região",
+    # adicione aqui outros módulos exclusivos do admin, se houver
+}
+
+
+def is_admin() -> bool:
+    """Retorna True se o usuário logado for admin."""
+    return st.session_state.get("logado", False) and st.session_state.get("perfil") == "admin"
+
+
+def pode_acessar_modulo(modulo: str) -> bool:
+    """Verifica se o usuário logado pode acessar o módulo informado."""
+    if not st.session_state.get("logado", False):
+        return False
+    if modulo in MODULOS_EXCLUSIVOS_ADMIN:
+        return is_admin()
+    return True
+
+
+# ============================================================================
 # 🔐 FUNÇÕES DE LOCALSTORAGE
 # ============================================================================
 
@@ -55,11 +79,11 @@ def set_local_storage_token(token):
         height=0,
         width=0,
     )
-    
+
     # Pequena pausa para o JavaScript ser executado
     import time
     time.sleep(0.3)
-    
+
     # Verifica se o token foi realmente salvo
     token_verificado = get_local_storage_token()
     if token_verificado == token:
@@ -81,12 +105,12 @@ def get_mongo_client():
         username = st.secrets.get("MONGO_USERNAME", "")
         password = st.secrets.get("MONGO_PASSWORD", "")
         cluster_url = st.secrets.get("MONGO_CLUSTER_URL", "cluster0.6eywlbl.mongodb.net")
-    
+
     u = urllib.parse.quote_plus(username)
     p = urllib.parse.quote_plus(password)
-    
+
     uri = f"mongodb+srv://{u}:{p}@{cluster_url}/?retryWrites=true&w=majority&appName=Cluster0"
-    
+
     return MongoClient(uri)
 
 def get_db_connection():
@@ -127,20 +151,20 @@ def validar_token(token):
     """
     if not token:
         return None
-    
+
     try:
         usuarios_coll = get_usuarios_collection()
-        
+
         # Limpa tokens expirados antes de validar
         limpar_tokens_expirados()
-        
+
         # Busca usuário com token válido e ativo
         usuario = usuarios_coll.find_one({
             "token_autologin": token,
             "token_expira_em": {"$gt": datetime.utcnow()},
             "ativo": True
         })
-        
+
         return usuario
     except Exception as e:
         print(f"⚠️ Erro ao validar token: {e}")
@@ -155,52 +179,52 @@ def login():
     st.sidebar.title("🔐 Login CRM")
     login_input = st.sidebar.text_input("Usuário", key="login_input")
     senha_input = st.sidebar.text_input("Senha", type="password", key="senha_input")
-    
+
     is_fixed_user = (
         login_input == st.secrets["usuarios"]["recepcao_login"] or
         login_input == st.secrets["usuarios"]["admin_login"]
     )
-    
+
     manter_conectado = False
     if not is_fixed_user:
         manter_conectado = st.sidebar.checkbox("✅ Manter conectado", value=False)
     else:
         st.sidebar.caption("👤 Usuário fixo: sessão não persiste após fechar o navegador.")
-    
+
     if st.sidebar.button("Entrar", key="btn_entrar"):
         # === 1. Logins FIXOS (admin / recepção) ===
         if (login_input == st.secrets["usuarios"]["recepcao_login"] and
             senha_input == st.secrets["usuarios"]["recepcao_senha"]):
             _set_session("recepcao", login_input)
             st.rerun()
-        
+
         elif (login_input == st.secrets["usuarios"]["admin_login"] and
               senha_input == st.secrets["usuarios"]["admin_senha"]):
             _set_session("admin", login_input)
             st.rerun()
-        
+
         # === 2. Usuários DINÂMICOS (MongoDB) ===
         else:
             usuarios_coll = get_usuarios_collection()
             usuario = usuarios_coll.find_one({"login": login_input})
-            
+
             if not usuario:
                 st.sidebar.error("❌ Usuário ou senha inválidos")
                 return
-            
+
             # Verifica se usuário está ativo
             if not usuario.get("ativo", True):
                 st.sidebar.error("❌ Usuário desativado. Contate o administrador.")
                 return
-            
+
             # Valida senha com SHA-256
             senha_hash = hashlib.sha256(senha_input.encode()).hexdigest()
             if usuario.get("senha_hash") != senha_hash:
                 st.sidebar.error("❌ Usuário ou senha inválidos")
                 return
-            
+
             perfil = usuario.get("perfil")
-            
+
             # Perfis válidos
             perfis_validos = [
                 "embaixador", "tecnico", "pap", "revenda",
@@ -208,11 +232,11 @@ def login():
                 "supervisao_n1", "supervisao_n2", "supervisao_n3",
                 "diretoria"
             ]
-            
+
             if perfil not in perfis_validos:
                 st.sidebar.error("❌ Perfil não reconhecido.")
                 return
-            
+
             # Configura sessão
             _set_session(
                 perfil=perfil,
@@ -221,14 +245,14 @@ def login():
                 codigo_revenda=usuario.get("codigo_revenda"),
                 login_tecnico=usuario.get("login") if perfil == "tecnico" else None
             )
-            
+
             # Persistência SÓ para dinâmicos
             if manter_conectado:
                 sucesso = _handle_persistent_login(login_input)
                 if not sucesso:
                     st.sidebar.warning("⚠️ Não foi possível ativar 'Manter conectado'. Faça login novamente.")
                     return
-            
+
             st.rerun()
 
 # ============================================================================
@@ -240,7 +264,7 @@ def _set_session(perfil, nome_exibicao=None, codigo_embaixador=None, codigo_reve
     st.session_state["logado"] = True
     st.session_state["perfil"] = perfil
     st.session_state["nome_usuario"] = nome_exibicao or login_tecnico or "Usuário"
-    
+
     if codigo_embaixador:
         st.session_state["codigo_embaixador"] = codigo_embaixador
     if codigo_revenda:
@@ -255,17 +279,17 @@ def _handle_persistent_login(login):
     """
     try:
         usuarios_coll = get_usuarios_collection()
-        
+
         # 1. Limpa tokens antigos do usuário (evita múltiplos tokens)
         usuarios_coll.update_one(
             {"login": login},
             {"$unset": {"token_autologin": "", "token_expira_em": ""}}
         )
-        
+
         # 2. Gera novo token
         token = str(uuid.uuid4())
         expira_em = datetime.utcnow() + timedelta(days=30)
-        
+
         # 3. Salva no MongoDB
         result = usuarios_coll.update_one(
             {"login": login},
@@ -276,37 +300,15 @@ def _handle_persistent_login(login):
             }},
             upsert=False
         )
-        
+
         if result.matched_count == 0:
             st.error("⚠️ Erro: usuário não encontrado no MongoDB.")
             return False
-        
+
         # 4. Salva no localStorage (com verificação)
         sucesso = set_local_storage_token(token)
-        
+
         if sucesso:
             # 5. Registra sessão ativa
             if "active_sessions" not in st.session_state:
                 st.session_state["active_sessions"] = {}
-            st.session_state["active_sessions"][token] = {
-                "login": login,
-                "expira_em": expira_em
-            }
-            
-            st.toast(
-                "✅ Sessão persistente ativada! Você permanecerá conectado por 30 dias.",
-                icon="🔒"
-            )
-            return True
-        else:
-            # Remove token do MongoDB se não salvou no localStorage
-            usuarios_coll.update_one(
-                {"login": login},
-                {"$unset": {"token_autologin": "", "token_expira_em": ""}}
-            )
-            st.warning("⚠️ Não foi possível salvar o token no navegador. 'Manter conectado' desativado.")
-            return False
-            
-    except Exception as e:
-        st.error(f"❌ Erro ao configurar persistência: {e}")
-        return False
