@@ -9,6 +9,8 @@ Persistência:
 - Planilha lida uma única vez (engine calamine quando disponível).
 - Aba 'Base Parcelas' salva como Parquet no GridFS.
 - Metadados e clientes/condomínios salvos no MongoDB (coleção própria do módulo).
+- Registros sanitizados (NaT/NaN -> None, timestamps naive, numpy -> Python) antes do insert.
+- Inserção em lotes de 5.000 registros (evita limite de 16 MB do MongoDB).
 - Recarrega automaticamente em sessões futuras.
 
 Acesso: exclusivo para perfil 'admin'.
@@ -143,6 +145,116 @@ def _classificar_status_serie(serie):
     )
 
 
+# ==================== SANITIZAÇÃO (MongoDB / Parquet) ====================
+def _sanitizar_registro(registro: dict) -> dict:
+    """
+    Sanitiza um registro (dict) para ser compatível com o BSON do MongoDB:
+      - NaT / NaN / inf -> None
+      - Timestamps com timezone -> datetime naive (UTC removido)
+      - numpy scalars -> tipos nativos do Python
+      - Period / Interval / Categorical -> string
+    """
+    def _conv(v):
+        if v is None:
+            return None
+
+        # pandas NaT / NaN
+        try:
+            if pd.isna(v):
+                return None
+        except (TypeError, ValueError):
+            pass
+
+        # datetime / Timestamp
+        if isinstance(v, (pd.Timestamp, datetime)):
+            try:
+                if pd.isna(v):
+                    return None
+                # Remove timezone (converte para naive)
+                if getattr(v, 'tzinfo', None) is not None:
+                    v = v.tz_convert(None) if hasattr(v, 'tz_convert') else v.replace(tzinfo=None)
+                if hasattr(v, 'to_pydatetime'):
+                    v = v.to_pydatetime()
+                return v.replace(tzinfo=None) if getattr(v, 'tzinfo', None) is not None else v
+            except Exception:
+                return None
+
+        # numpy scalars
+        if isinstance(v, np.generic):
+            try:
+                v = v.item()
+            except Exception:
+                return str(v)
+
+        # float inf
+        if isinstance(v, float):
+            if np.isinf(v) or np.isnan(v):
+                return None
+            return v
+
+        # Period / Interval
+        if isinstance(v, (pd.Period, pd.Interval)):
+            return str(v)
+
+        # Tipos básicos
+        if isinstance(v, (str, int, float, bool)):
+            return v
+
+        # Listas / tuplas / dicts (recursivo)
+        if isinstance(v, (list, tuple)):
+            return [_conv(x) for x in v]
+        if isinstance(v, dict):
+            return {k: _conv(val) for k, val in v.items()}
+
+        # Fallback: string
+        return str(v)
+
+    return {k: _conv(v) for k, v in registro.items()}
+
+
+def _inserir_em_lotes(colecao, df: pd.DataFrame, tamanho_lote: int = 5000):
+    """
+    Insere um DataFrame no MongoDB em lotes, sanitizando cada registro.
+    Evita estourar o limite de 16 MB por documento e erros de serialização.
+    """
+    if df is None or df.empty:
+        return 0
+
+    total = 0
+    registros = df.to_dict('records')
+    for i in range(0, len(registros), tamanho_lote):
+        lote = registros[i:i + tamanho_lote]
+        lote_sanitizado = [_sanitizar_registro(r) for r in lote]
+        if lote_sanitizado:
+            colecao.insert_many(lote_sanitizado, ordered=False)
+            total += len(lote_sanitizado)
+    return total
+
+
+def _sanitizar_dataframe_para_parquet(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Sanitiza um DataFrame para ser salvo em Parquet (pyarrow):
+      - Colunas de data com NaT são mantidas como datetime (Parquet aceita null)
+      - Colunas object com tipos mistos são convertidas para string
+    """
+    df = df.copy()
+    df.columns = [str(c) for c in df.columns]
+
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_datetime64_any_dtype(s) or s.dtype != object:
+            continue
+        tipo = pd.api.types.infer_dtype(s, skipna=True)
+        if tipo in ("datetime", "datetime64", "date"):
+            df[col] = pd.to_datetime(s, errors="coerce")
+        elif tipo in ("integer", "floating", "mixed-integer-float", "string", "boolean", "empty"):
+            continue
+        else:
+            df[col] = s.where(s.isna(), s.astype(str))
+
+    return df
+
+
 # ==================== LEITURA OTIMIZADA DO EXCEL ====================
 def _abrir_excel(arquivo):
     """
@@ -180,23 +292,22 @@ def _salvar_planilha(db, df_clientes, df_condominios, df_parcelas, nome_arquivo)
     df_cli = df_clientes.copy()
     df_cli['module'] = MODULE_NAME
     df_cli['_import_batch'] = batch_id
-    if not df_cli.empty:
-        db[COLECOES['clientes']].insert_many(df_cli.to_dict('records'))
+    _inserir_em_lotes(db[COLECOES['clientes']], df_cli)
 
     # Condomínios
     df_cond = df_condominios.copy()
     df_cond['module'] = MODULE_NAME
     df_cond['_import_batch'] = batch_id
-    if not df_cond.empty:
-        db[COLECOES['condominios']].insert_many(df_cond.to_dict('records'))
+    _inserir_em_lotes(db[COLECOES['condominios']], df_cond)
 
     # Parcelas -> Parquet no GridFS
     parcelas_file_id = None
     if df_parcelas is not None and not df_parcelas.empty:
         try:
             import pyarrow  # noqa: F401
+            df_parc_sanitizado = _sanitizar_dataframe_para_parquet(df_parcelas)
             buffer = io.BytesIO()
-            df_parcelas.to_parquet(buffer, index=False)
+            df_parc_sanitizado.to_parquet(buffer, index=False)
             buffer.seek(0)
             parcelas_file_id = _get_gridfs(db).put(
                 buffer.getvalue(),
