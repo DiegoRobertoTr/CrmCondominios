@@ -4,8 +4,10 @@ Módulo: Inadimplência Condomínios
 Análise dedicada de inadimplência (atrasos financeiros) por condomínio e por zona/região.
 
 Funcionalidades:
-- Filtro inteligente: selecione a visão por Condomínio, Bairro ou Zona/Região
-- Botão "🔄 Carregar Últimos Dados do Banco" na tela inicial para restaurar dados do MongoDB/GridFS.
+- Importação direta da planilha Excel (abas Condominios, Dados, Base Parcelas)
+- Persistência no MongoDB/GridFS (Parquet) para reutilização
+- Botão "🔄 Carregar Últimos Dados do Banco" na tela inicial
+- Filtro inteligente: Condomínio, Bairro ou Zona/Região
 - Filtro de período (presets + personalizado)
 - Seleção dinâmica (todos pré-selecionados, ou subconjunto)
 - Evolução mensal da inadimplência por condomínio (linhas, heatmap e tabela pivô)
@@ -88,7 +90,99 @@ def _dataframe_disponivel() -> bool:
     )
 
 
-# ==================== RESTAURAÇÃO DE DADOS ====================
+# ==================== NORMALIZAÇÃO DE COLUNAS ====================
+
+def _normalizar_colunas_condominios(df: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza nomes de colunas da aba Condominios (typos e acentos)."""
+    mapa = {
+        'ID': 'ID',
+        'Condomínio': 'Condomínio',
+        'Condominio': 'Condomínio',
+        'CONDOMINIO': 'Condomínio',
+        'CNPJ': 'CNPJ',
+        'Cidade': 'Cidade',
+        'Endereço': 'Endereço',
+        'Endereco': 'Endereço',
+        'Número': 'Número',
+        'Numero': 'Número',
+        'CEP': 'CEP',
+        'Sindico': 'Síndico',
+        'Síndico': 'Síndico',
+        'Celular sindico': 'Celular Síndico',
+        'Data cadastro': 'Data cadastro',
+        'Apartamentos': 'Apartamentos',
+        'Região': 'Região',
+        'Regiao': 'Região',
+        'Zona': 'Região',
+    }
+    df = df.rename(columns={c: mapa.get(c, c) for c in df.columns})
+    # Remove colunas de concorrentes que não são usadas
+    cols_manter = [c for c in df.columns if not c.startswith('Concorrente')]
+    return df[cols_manter].copy()
+
+
+def _normalizar_colunas_dados(df: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza nomes de colunas da aba Dados."""
+    mapa = {
+        'FILIAL': 'FILIAL',
+        'STATUS ACESSO': 'STATUS ACESSO',
+        'CONDOMANIO': 'CONDOMANIO',
+        'CONDOMINIO': 'CONDOMANIO',
+        'CONDOMÍNIO': 'CONDOMANIO',
+        'CANAL DE VENDA': 'CANAL DE VENDA',
+        'ID': 'ID',
+        'RAZAO SOCIAL/NOME': 'RAZAO SOCIAL/NOME',
+        'CNPJ/CPF': 'CNPJ/CPF',
+        'TELEFONE CELULAR': 'TELEFONE CELULAR',
+        'ENDEREAO': 'ENDEREÇO',
+        'ENDEREÇO': 'ENDEREÇO',
+        'NAMERO': 'NÚMERO',
+        'NÚMERO': 'NÚMERO',
+        'BLOCO': 'BLOCO',
+        'APARTAMENTO': 'APARTAMENTO',
+        'CEP': 'CEP',
+        'BAIRRO': 'BAIRRO',
+        'CIDADE': 'CIDADE',
+        'E-MAIL PRINCIPAL': 'E-MAIL PRINCIPAL',
+        'PLANO DE VENDA': 'PLANO DE VENDA',
+        'DESCRIAAO': 'DESCRIÇÃO',
+        'DESCRIÇÃO': 'DESCRIÇÃO',
+        'DATA DE CADASTRO NO SISTEMA': 'DATA DE CADASTRO NO SISTEMA',
+        'DATA ATIVAAAO': 'DATA ATIVAÇÃO',
+        'DATA ATIVAÇÃO': 'DATA ATIVAÇÃO',
+        'DATA DO CANCELAMENTO': 'DATA DO CANCELAMENTO',
+        'MOTIVO': 'MOTIVO',
+        'DATA DE NASCIMENTO': 'DATA DE NASCIMENTO',
+        'DATA RENOVAAAO': 'DATA RENOVAÇÃO',
+        'DATA RENOVAÇÃO': 'DATA RENOVAÇÃO',
+        'FINANCEIRO EM ATRASO': 'FINANCEIRO EM ATRASO',
+        'TIPO CONTRATO': 'TIPO CONTRATO',
+    }
+    return df.rename(columns={c: mapa.get(c, c) for c in df.columns}).copy()
+
+
+def _normalizar_colunas_parcelas(df: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza nomes de colunas da aba Base Parcelas."""
+    mapa = {
+        'FILIAL': 'FILIAL',
+        'ID': 'ID',
+        'RAZAO SOCIAL/NOME': 'RAZAO SOCIAL/NOME',
+        'STATUS CONTRATO': 'STATUS CONTRATO',
+        'STATUS ACESSO': 'STATUS ACESSO',
+        'DATA ATIVAAAO': 'DATA ATIVAÇÃO',
+        'DATA ATIVAÇÃO': 'DATA ATIVAÇÃO',
+        'DATA DO VENCIMENTO': 'DATA DO VENCIMENTO',
+        'NAMERO DA PARCELA RECORRENTE': 'NÚMERO DA PARCELA',
+        'NÚMERO DA PARCELA': 'NÚMERO DA PARCELA',
+        'ID 2': 'ID 2',
+        'PLANO DE VENDA': 'PLANO DE VENDA',
+        'STATUS': 'STATUS',
+        'VALOR': 'VALOR',
+    }
+    return df.rename(columns={c: mapa.get(c, c) for c in df.columns}).copy()
+
+
+# ==================== MONGO / GRIDFS ====================
 
 def _mongo_client():
     from pymongo import MongoClient
@@ -102,6 +196,60 @@ def _mongo_client():
         c = st.secrets.get("MONGO_CLUSTER_URL", "cluster0.6eywlbl.mongodb.net")
     uri = f"mongodb+srv://{quote_plus(u)}:{quote_plus(p)}@{c}/?retryWrites=true&w=majority&appName=Cluster0"
     return MongoClient(uri)
+
+
+def _salvar_no_mongodb(df_clientes, df_condominios, df_parcelas):
+    """Persiste os dados no MongoDB/GridFS (Parquet para parcelas)."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from gridfs import GridFS
+        from bson import ObjectId
+
+        client = _mongo_client()
+        db = client.crm_db
+        fs = GridFS(db)
+
+        # Salva clientes e condomínios em coleções (substitui)
+        db[COLECAO_DADOS_PROCESSADOS].drop()
+        if not df_clientes.empty:
+            db[COLECAO_DADOS_PROCESSADOS].insert_many(
+                df_clientes.to_dict('records')
+            )
+        if not df_condominios.empty:
+            # Coleção separada para condomínios
+            db['condominios_base'].drop()
+            db['condominios_base'].insert_many(
+                df_condominios.to_dict('records')
+            )
+
+        # Salva parcelas no GridFS como Parquet
+        # Remove arquivos antigos do módulo
+        for f in db['fs.files'].find({'metadata.module': PARCELAS_GRIDFS_MODULE}):
+            fs.delete(f['_id'])
+
+        buf = io.BytesIO()
+        df_parcelas.to_parquet(buf, index=False, engine='pyarrow')
+        buf.seek(0)
+        file_id = fs.put(
+            buf.getvalue(),
+            filename=f"condominios_parcelas_{datetime.now().strftime('%Y%m%d_%H%M%S')}.parquet",
+            metadata={'module': PARCELAS_GRIDFS_MODULE, 'timestamp': datetime.now()},
+        )
+
+        # Metadados
+        db[COLECAO_METADADOS].insert_one({
+            'timestamp': datetime.now(),
+            'file_id': file_id,
+            'qtd_clientes': len(df_clientes),
+            'qtd_condominios': len(df_condominios),
+            'qtd_parcelas': len(df_parcelas),
+            'module': PARCELAS_GRIDFS_MODULE,
+        })
+
+        return True, file_id
+    except Exception as e:
+        return False, str(e)
 
 
 def _restaurar_dados_do_mongodb():
@@ -129,12 +277,12 @@ def _restaurar_dados_do_mongodb():
         # TENTATIVA 2: Acesso direto
         client = _mongo_client()
         db = client.crm_db
-        
+
         meta = None
         for col_meta in ['condominios_meta', 'meta', 'relatorios_meta', 'condominios_metadados']:
             meta = db[col_meta].find_one(sort=[("timestamp", -1)])
             if meta: break
-        
+
         df_clientes = pd.DataFrame()
         for col_dados in ['condominios_relatorios', 'clientes_condominios', 'condominios_clientes']:
             cursor = db[col_dados].find({}, {"_id": 0}).limit(200000)
@@ -144,7 +292,7 @@ def _restaurar_dados_do_mongodb():
                 if not df_clientes.empty: break
 
         df_condominios = pd.DataFrame()
-        for col_dados in ['condominios_relatorios', 'condominios_base', 'condominios_info']:
+        for col_dados in ['condominios_base', 'condominios_relatorios', 'condominios_info']:
             cursor = db[col_dados].find({}, {"_id": 0}).limit(200000)
             df_temp = pd.DataFrame(list(cursor))
             if not df_temp.empty and 'Condomínio' in df_temp.columns:
@@ -157,7 +305,7 @@ def _restaurar_dados_do_mongodb():
         file_id = None
         for pf in parquet_files:
             nome = pf.get('filename', '')
-            if 'parcela' in nome.lower() or pf.get('metadata', {}).get('module') == 'condominios_parcelas':
+            if 'parcela' in nome.lower() or pf.get('metadata', {}).get('module') == PARCELAS_GRIDFS_MODULE:
                 file_id = pf['_id']
                 break
         if not file_id and parquet_files:
@@ -187,6 +335,55 @@ def _restaurar_dados_do_mongodb():
 
     except Exception as e:
         return False, f"❌ Erro ao restaurar dados: {str(e)}"
+
+
+# ==================== IMPORTAÇÃO DE EXCEL ====================
+
+def _importar_excel(uploaded_file):
+    """Lê o Excel e retorna (df_clientes, df_condominios, df_parcelas)."""
+    try:
+        xls = pd.ExcelFile(uploaded_file)
+        abas = xls.sheet_names
+        st.info(f"📄 Abas encontradas: {', '.join(abas)}")
+
+        # Localiza as abas por nome (case-insensitive)
+        def _achar_aba(nomes_alvo):
+            for nome in abas:
+                if any(alvo.lower() in nome.lower() for alvo in nomes_alvo):
+                    return nome
+            return None
+
+        aba_cond = _achar_aba(['Condominios', 'Condomínios'])
+        aba_dados = _achar_aba(['Dados'])
+        aba_parcelas = _achar_aba(['Base Parcelas', 'Parcelas'])
+
+        if not aba_cond or not aba_dados or not aba_parcelas:
+            return None, None, None, (
+                f"❌ Não foi possível localizar as abas necessárias. "
+                f"Encontradas: {abas}. Esperado: Condominios, Dados, Base Parcelas."
+            )
+
+        df_condominios = pd.read_excel(xls, sheet_name=aba_cond)
+        df_clientes = pd.read_excel(xls, sheet_name=aba_dados)
+        df_parcelas = pd.read_excel(xls, sheet_name=aba_parcelas)
+
+        # Normaliza colunas
+        df_condominios = _normalizar_colunas_condominios(df_condominios)
+        df_clientes = _normalizar_colunas_dados(df_clientes)
+        df_parcelas = _normalizar_colunas_parcelas(df_parcelas)
+
+        # Valida colunas mínimas
+        if 'ID' not in df_condominios.columns or 'Condomínio' not in df_condominios.columns:
+            return None, None, None, "❌ Aba Condominios sem colunas 'ID' e/ou 'Condomínio'."
+        if 'CONDOMANIO' not in df_clientes.columns or 'ID' not in df_clientes.columns:
+            return None, None, None, "❌ Aba Dados sem colunas 'CONDOMANIO' e/ou 'ID'."
+        if 'ID' not in df_parcelas.columns or 'DATA DO VENCIMENTO' not in df_parcelas.columns or 'STATUS' not in df_parcelas.columns:
+            return None, None, None, "❌ Aba Base Parcelas sem colunas 'ID', 'DATA DO VENCIMENTO' e/ou 'STATUS'."
+
+        return df_clientes, df_condominios, df_parcelas, None
+
+    except Exception as e:
+        return None, None, None, f"❌ Erro ao ler Excel: {str(e)}"
 
 
 # ==================== CÁLCULO PRINCIPAL ====================
@@ -250,9 +447,11 @@ def _calcular_inadimplencia_evolutiva(
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     mapa_cli_cond = cli[['ID', 'CONDOMANIO', '_is_ativo']].drop_duplicates('ID')
+
+    # Base de clientes ativos (da aba Dados)
     total_ativos_por_cond = (
         mapa_cli_cond[mapa_cli_cond['_is_ativo']]
-        .groupby('CONDOMANIO').size().rename('clientes_ativos')
+        .groupby('CONDOMANIO').size().rename('clientes_ativos_base')
     )
 
     mapa_cond_nome = dict(zip(cond['ID'], cond['Condomínio'])) if 'Condomínio' in cond.columns else {}
@@ -287,15 +486,32 @@ def _calcular_inadimplencia_evolutiva(
                 'CONDOMANIO', 'clientes_inadimplentes', 'parcelas_vencidas', 'valor_em_atraso'
             ])
 
-        todos = pd.DataFrame({'CONDOMANIO': cond['ID'].tolist()})
-        agg = todos.merge(agg, on='CONDOMANIO', how='left').fillna({
+        todos_cond = pd.DataFrame({'CONDOMANIO': cond['ID'].tolist()})
+        agg = todos_cond.merge(agg, on='CONDOMANIO', how='left').fillna({
             'clientes_inadimplentes': 0, 'parcelas_vencidas': 0, 'valor_em_atraso': 0.0,
         })
-        agg['clientes_ativos'] = agg['CONDOMANIO'].map(total_ativos_por_cond).fillna(0).astype(int)
+
+        # Base de clientes ativos (original)
+        agg['clientes_ativos_base'] = agg['CONDOMANIO'].map(total_ativos_por_cond).fillna(0).astype(int)
+
+        # Clientes desativados que possuem alguma parcela "A receber" com vencimento até fim_mes
+        clientes_desativados_com_parcela = parcelas_areceber[
+            (parcelas_areceber[col_venc] <= fim_mes)
+        ].merge(
+            mapa_cli_cond[~mapa_cli_cond['_is_ativo']][['ID', 'CONDOMANIO']],
+            on='ID', how='inner'
+        ).groupby('CONDOMANIO')['ID'].nunique().rename('clientes_desativados_com_parcela')
+
+        agg['clientes_desativados_com_parcela'] = agg['CONDOMANIO'].map(clientes_desativados_com_parcela).fillna(0).astype(int)
+
+        # Universo total para cálculo da taxa = ativos + desativados com parcela a receber
+        agg['clientes_ativos'] = agg['clientes_ativos_base'] + agg['clientes_desativados_com_parcela']
+
         agg['taxa_inadimplencia'] = np.where(
             agg['clientes_ativos'] > 0,
             agg['clientes_inadimplentes'] / agg['clientes_ativos'] * 100, 0.0
         ).round(2)
+
         agg['Condomínio'] = agg['CONDOMANIO'].map(mapa_cond_nome).fillna(agg['CONDOMANIO'].astype(str))
         agg['Região'] = agg['CONDOMANIO'].map(mapa_cond_regiao).fillna('N/A')
         agg['ano'] = cursor.year
@@ -349,20 +565,56 @@ def render_inadimplencia_condominios():
     )
     st.caption(
         "Análise de atrasos financeiros por condomínio e por zona/região. "
-        "Utiliza a base de parcelas já importada no módulo de Relatórios Condomínios."
+        "Utiliza a base de parcelas (aba Base Parcelas) para identificar inadimplência "
+        "mesmo em contratos desativados."
     )
 
     # ---------- TELA DE CARREGAMENTO ----------
     if not _dataframe_disponivel():
         st.warning(
             "⚠️ **Base de dados não carregada nesta sessão.**\n\n"
-            "Se você já importou a planilha no módulo **Relatórios Condomínios**, "
-            "clique no botão abaixo para restaurar os dados do banco de dados (MongoDB/GridFS) "
-            "sem precisar reenviar o arquivo."
+            "Você pode **importar a planilha Excel diretamente aqui** ou "
+            "**restaurar os últimos dados salvos no MongoDB/GridFS**."
         )
 
-        col_b1, col_b2 = st.columns([2, 3])
-        with col_b1:
+        tab1, tab2 = st.tabs(["📤 Importar Planilha Excel", "🔄 Carregar do Banco"])
+
+        with tab1:
+            uploaded_file = st.file_uploader(
+                "Selecione a planilha Excel (abas: Condominios, Dados, Base Parcelas)",
+                type=["xlsx", "xls"],
+                key="inad_uploader",
+            )
+            if uploaded_file is not None:
+                if st.button("📥 Processar e Salvar no Banco", type="primary", use_container_width=True):
+                    with st.spinner("🔍 Lendo planilha e normalizando dados..."):
+                        df_cli, df_cond, df_parc, erro = _importar_excel(uploaded_file)
+                    if erro:
+                        st.error(erro)
+                    else:
+                        with st.spinner("💾 Salvando no MongoDB/GridFS..."):
+                            ok, res = _salvar_no_mongodb(df_cli, df_cond, df_parc)
+                        if ok:
+                            st.session_state['condominios_dados_clientes'] = df_cli
+                            st.session_state['condominios_dados_condominios'] = df_cond
+                            st.session_state['condominios_dados_parcelas'] = df_parc
+                            st.session_state['condominios_file_id'] = res
+                            st.session_state['condominios_processado'] = True
+                            st.success(
+                                f"✅ Planilha importada e salva no banco! "
+                                f"Clientes: {len(df_cli):,} · Condomínios: {len(df_cond):,} · "
+                                f"Parcelas: {len(df_parc):,}".replace(",", ".")
+                            )
+                            st.rerun()
+                        else:
+                            st.warning(f"⚠️ Dados carregados na sessão, mas houve erro ao salvar no banco: {res}")
+                            st.session_state['condominios_dados_clientes'] = df_cli
+                            st.session_state['condominios_dados_condominios'] = df_cond
+                            st.session_state['condominios_dados_parcelas'] = df_parc
+                            st.session_state['condominios_processado'] = True
+                            st.rerun()
+
+        with tab2:
             if st.button("🔄 Carregar Últimos Dados do Banco", type="primary", use_container_width=True):
                 with st.spinner("🔍 Buscando dados no MongoDB/GridFS..."):
                     ok, msg = _restaurar_dados_do_mongodb()
@@ -371,12 +623,11 @@ def render_inadimplencia_condominios():
                     st.rerun()
                 else:
                     st.error(msg)
-        with col_b2:
-            st.info(
-                "💡 **Prefere reenviar o arquivo?** "
-                "Vá em **Relatórios Condomínios** → Importar planilha. "
-                "Depois volte aqui — os dados serão lidos automaticamente."
-            )
+
+        st.info(
+            "💡 **Dica:** Ao importar a planilha aqui, os dados são salvos no MongoDB/GridFS "
+            "e ficam disponíveis para os próximos acessos sem precisar reenviar o arquivo."
+        )
         return
 
     # ---------- DADOS DISPONÍVEIS ----------
@@ -431,7 +682,7 @@ def render_inadimplencia_condominios():
     # FILTRO INTELIGENTE (Condomínio / Bairro / Zona)
     # ==========================================
     st.markdown("### 🏢 Seleção de Escopo")
-    
+
     col_v1, col_v2 = st.columns([1, 2])
     with col_v1:
         tipo_filtro = st.radio(
@@ -440,11 +691,10 @@ def render_inadimplencia_condominios():
             horizontal=True,
             key="inad_tipo_filtro"
         )
-    
+
     col_bairro = 'Bairro' if 'Bairro' in df_condominios.columns else ('BAIRRO' if 'BAIRRO' in df_condominios.columns else None)
     col_regiao = 'Região' if 'Região' in df_condominios.columns else ('Zona' if 'Zona' in df_condominios.columns else None)
 
-    # Chaves separadas para controle de estado (evita erro do Streamlit)
     key_opcoes = "inad_escopo_opcoes"
     key_selecao = "inad_escopo_selecionados"
 
@@ -464,14 +714,13 @@ def render_inadimplencia_condominios():
             todos_escopos = []
             label_multiselect = "Nenhuma opção disponível"
 
-        # Se mudou o tipo de filtro (as opções mudaram), reinicia a seleção
         if st.session_state.get(key_opcoes) != todos_escopos:
             st.session_state[key_selecao] = todos_escopos
             st.session_state[key_opcoes] = todos_escopos
 
         escopos_selecionados = st.multiselect(
             label_multiselect,
-            options=todos_escopos, 
+            options=todos_escopos,
             key=key_selecao
         )
 
@@ -489,7 +738,6 @@ def render_inadimplencia_condominios():
         st.warning(f"⚠️ Selecione ao menos um item em {tipo_filtro}.")
         return
 
-    # Converte os selecionados para lista de IDs de condomínios
     if tipo_filtro == "Condomínio":
         mapa_nome_id = dict(zip(df_condominios['Condomínio'].astype(str), df_condominios['ID'].astype(int)))
         ids_selecionados = tuple(sorted({mapa_nome_id[n] for n in escopos_selecionados}))
