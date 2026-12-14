@@ -2,7 +2,7 @@
 Módulo: Análise Detalhada de Cancelamentos por Região
 =====================================================
 Módulo independente que reutiliza a mesma planilha do módulo de Relatórios Condomínios
-(abas Clientes, Condomínios e Parcelas) e oferece análise detalhada de cancelamentos
+(abas 'Dados', 'Condominios' e 'Base Parcelas') e oferece análise detalhada de cancelamentos
 por Região (Zona Oeste, Zona Norte, etc.) com filtro de período próprio.
 
 Persistência:
@@ -36,6 +36,17 @@ COLECOES = {
     'meta': f'{MODULE_NAME}_meta',
 }
 PARCELAS_GRIDFS_MODULE = f'{MODULE_NAME}_parcelas'
+
+# Nomes reais das abas usados no módulo de Relatórios Condomínios
+ABAS_ESPERADAS = {
+    'clientes': ['Dados', 'Clientes', 'Cliente'],
+    'condominios': ['Condominios', 'Condomínios', 'Condominio', 'Condomínio'],
+    'parcelas': ['Base Parcelas', 'Parcelas', 'Parcela'],
+}
+
+# Colunas obrigatórias (mesmas do relatorios_condominios.py)
+COLUNAS_OBRIGATORIAS_CLIENTES = ['CONDOMANIO', 'STATUS ACESSO']
+COLUNAS_OBRIGATORIAS_CONDOMINIOS = ['ID', 'Condomínio', 'Apartamentos', 'Região']
 
 MESES_PT = {
     1: 'Janeiro', 2: 'Fevereiro', 3: 'Março', 4: 'Abril',
@@ -132,6 +143,29 @@ def _classificar_status_serie(serie):
     )
 
 
+# ==================== LEITURA OTIMIZADA DO EXCEL ====================
+def _abrir_excel(arquivo):
+    """
+    Abre a planilha UMA única vez (o pd.ExcelFile é reaproveitado para todas as abas).
+    Usa o engine 'calamine' (bem mais rápido que openpyxl) quando disponível; caso contrário
+    cai para o engine padrão.
+    """
+    try:
+        arquivo.seek(0)
+        return pd.ExcelFile(arquivo, engine="calamine")
+    except Exception:
+        arquivo.seek(0)
+        return pd.ExcelFile(arquivo)
+
+
+def _has_calamine():
+    try:
+        import python_calamine  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 # ==================== PERSISTÊNCIA ====================
 def _salvar_planilha(db, df_clientes, df_condominios, df_parcelas, nome_arquivo):
     """Salva os dados no MongoDB/GridFS e retorna o batch_id."""
@@ -226,39 +260,67 @@ def _carregar_planilha(db):
 
 
 def _processar_upload(arquivo):
-    """Lê a planilha enviada e retorna (df_clientes, df_condominios, df_parcelas)."""
-    engine = 'calamine' if _has_calamine() else None
-    try:
-        xls = pd.ExcelFile(arquivo, engine=engine) if engine else pd.ExcelFile(arquivo)
-    except Exception:
-        xls = pd.ExcelFile(arquivo)
-
+    """
+    Lê a planilha enviada e retorna (df_clientes, df_condominios, df_parcelas).
+    Reconhece os nomes reais das abas usados no módulo de Relatórios Condomínios:
+      - 'Dados'         -> clientes
+      - 'Condominios'   -> condomínios
+      - 'Base Parcelas' -> parcelas
+    Com fallback para variações de nome (Clientes, Condomínio, Parcelas, etc.).
+    """
+    # Abre a planilha uma única vez (calamine quando disponível)
+    xls = _abrir_excel(arquivo)
     sheet_names = xls.sheet_names
 
-    def _find_sheet(keywords):
+    def _find_sheet(candidatos_exatos, palavras_chave):
+        # 1) Tenta match exato (case-insensitive)
         for s in sheet_names:
-            sl = s.lower()
-            if any(k in sl for k in keywords):
+            if s.strip().lower() in [c.lower() for c in candidatos_exatos]:
+                return s
+        # 2) Tenta match por palavra-chave
+        for s in sheet_names:
+            sl = s.strip().lower()
+            if any(k in sl for k in palavras_chave):
                 return s
         return None
 
-    sheet_cli = _find_sheet(['clientes', 'cliente'])
-    sheet_cond = _find_sheet(['condominios', 'condomínio', 'condominio'])
-    sheet_parc = _find_sheet(['parcelas', 'parcela'])
+    sheet_cli = _find_sheet(
+        ABAS_ESPERADAS['clientes'],
+        ["dados", "clientes", "cliente"]
+    )
+    sheet_cond = _find_sheet(
+        ABAS_ESPERADAS['condominios'],
+        ["condominio", "condomínio", "condominios"]
+    )
+    sheet_parc = _find_sheet(
+        ABAS_ESPERADAS['parcelas'],
+        ["parcela", "parcelas", "base parcelas"]
+    )
 
-    df_clientes = pd.read_excel(xls, sheet_name=sheet_cli) if sheet_cli else pd.DataFrame()
-    df_condominios = pd.read_excel(xls, sheet_name=sheet_cond) if sheet_cond else pd.DataFrame()
-    df_parcelas = pd.read_excel(xls, sheet_name=sheet_parc) if sheet_parc else pd.DataFrame()
+    df_clientes = xls.parse(sheet_cli) if sheet_cli else pd.DataFrame()
+    df_condominios = xls.parse(sheet_cond) if sheet_cond else pd.DataFrame()
+    df_parcelas = xls.parse(sheet_parc) if sheet_parc else pd.DataFrame()
 
     return df_clientes, df_condominios, df_parcelas
 
 
-def _has_calamine():
-    try:
-        import python_calamine  # noqa: F401
-        return True
-    except Exception:
-        return False
+def _validar_colunas_obrigatorias(df_clientes, df_condominios):
+    """
+    Valida as colunas obrigatórias nas abas de clientes e condomínios.
+    Retorna (ok: bool, mensagem: str).
+    """
+    faltando_cli = [c for c in COLUNAS_OBRIGATORIAS_CLIENTES if c not in df_clientes.columns]
+    faltando_cond = [c for c in COLUNAS_OBRIGATORIAS_CONDOMINIOS if c not in df_condominios.columns]
+
+    if faltando_cli or faltando_cond:
+        partes = []
+        if faltando_cli:
+            partes.append(f"- Aba 'Dados' (clientes): faltando {faltando_cli}")
+        if faltando_cond:
+            partes.append(f"- Aba 'Condominios': faltando {faltando_cond}")
+        return False, "❌ Colunas obrigatórias ausentes:\n" + "\n".join(partes)
+
+    return True, ""
 
 
 # ==================== ANÁLISE ====================
@@ -393,7 +455,10 @@ def render_analise_cancelamentos_regiao():
 
     # ---------- UPLOAD ----------
     with st.expander("📤 Importar / Atualizar Planilha", expanded=not st.session_state.acr_dados_carregados):
-        st.markdown("Envie a **mesma planilha** usada no módulo de Relatórios Condomínios (abas Clientes, Condomínios e Parcelas).")
+        st.markdown(
+            "Envie a **mesma planilha** usada no módulo de Relatórios Condomínios "
+            "(abas **Dados**, **Condominios** e **Base Parcelas**)."
+        )
         arquivo = st.file_uploader(
             "Selecione a planilha (.xlsx)",
             type=["xlsx", "xls"],
@@ -404,13 +469,22 @@ def render_analise_cancelamentos_regiao():
                 with st.spinner("🔄 Lendo e salvando planilha..."):
                     try:
                         df_cli, df_cond, df_parc = _processar_upload(arquivo)
+
                         if df_cli.empty or df_cond.empty:
-                            st.error("❌ A planilha precisa conter as abas de Clientes e Condomínios.")
+                            st.error(
+                                "❌ A planilha precisa conter as abas **'Dados'** (clientes) e "
+                                "**'Condominios'** (condomínios), conforme o padrão do módulo de "
+                                "Relatórios Condomínios."
+                            )
                         else:
-                            batch_id = _salvar_planilha(db, df_cli, df_cond, df_parc, arquivo.name)
-                            st.success(f"✅ Planilha salva com sucesso! (batch {batch_id})")
-                            st.session_state.acr_dados_carregados = False
-                            st.rerun()
+                            ok, msg = _validar_colunas_obrigatorias(df_cli, df_cond)
+                            if not ok:
+                                st.error(msg)
+                            else:
+                                batch_id = _salvar_planilha(db, df_cli, df_cond, df_parc, arquivo.name)
+                                st.success(f"✅ Planilha salva com sucesso! (batch {batch_id})")
+                                st.session_state.acr_dados_carregados = False
+                                st.rerun()
                     except Exception as e:
                         st.error(f"❌ Erro ao processar planilha: {e}")
                         st.exception(e)
