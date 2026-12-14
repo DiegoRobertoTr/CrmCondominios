@@ -116,7 +116,6 @@ def _normalizar_colunas_condominios(df: pd.DataFrame) -> pd.DataFrame:
         'Zona': 'Região',
     }
     df = df.rename(columns={c: mapa.get(c, c) for c in df.columns})
-    # Remove colunas de concorrentes que não são usadas
     cols_manter = [c for c in df.columns if not c.startswith('Concorrente')]
     return df[cols_manter].copy()
 
@@ -210,21 +209,17 @@ def _salvar_no_mongodb(df_clientes, df_condominios, df_parcelas):
         db = client.crm_db
         fs = GridFS(db)
 
-        # Salva clientes e condomínios em coleções (substitui)
         db[COLECAO_DADOS_PROCESSADOS].drop()
         if not df_clientes.empty:
             db[COLECAO_DADOS_PROCESSADOS].insert_many(
                 df_clientes.to_dict('records')
             )
         if not df_condominios.empty:
-            # Coleção separada para condomínios
             db['condominios_base'].drop()
             db['condominios_base'].insert_many(
                 df_condominios.to_dict('records')
             )
 
-        # Salva parcelas no GridFS como Parquet
-        # Remove arquivos antigos do módulo
         for f in db['fs.files'].find({'metadata.module': PARCELAS_GRIDFS_MODULE}):
             fs.delete(f['_id'])
 
@@ -237,7 +232,6 @@ def _salvar_no_mongodb(df_clientes, df_condominios, df_parcelas):
             metadata={'module': PARCELAS_GRIDFS_MODULE, 'timestamp': datetime.now()},
         )
 
-        # Metadados
         db[COLECAO_METADADOS].insert_one({
             'timestamp': datetime.now(),
             'file_id': file_id,
@@ -258,7 +252,6 @@ def _restaurar_dados_do_mongodb():
         from gridfs import GridFS
         import pyarrow.parquet as pq
 
-        # TENTATIVA 1: Módulo de relatórios
         try:
             rel = importlib.import_module("modules.relatorios_condominios")
             funcoes_busca = ['carregar_dados_existentes', 'carregar_ultimo_batch', 'carregar_dados_processados', 'recarregar_dados']
@@ -274,7 +267,6 @@ def _restaurar_dados_do_mongodb():
         except Exception:
             pass
 
-        # TENTATIVA 2: Acesso direto
         client = _mongo_client()
         db = client.crm_db
 
@@ -340,13 +332,12 @@ def _restaurar_dados_do_mongodb():
 # ==================== IMPORTAÇÃO DE EXCEL ====================
 
 def _importar_excel(uploaded_file):
-    """Lê o Excel e retorna (df_clientes, df_condominios, df_parcelas)."""
+    """Lê o Excel e retorna (df_clientes, df_condominios, df_parcelas, erro)."""
     try:
         xls = pd.ExcelFile(uploaded_file)
         abas = xls.sheet_names
         st.info(f"📄 Abas encontradas: {', '.join(abas)}")
 
-        # Localiza as abas por nome (case-insensitive)
         def _achar_aba(nomes_alvo):
             for nome in abas:
                 if any(alvo.lower() in nome.lower() for alvo in nomes_alvo):
@@ -367,12 +358,10 @@ def _importar_excel(uploaded_file):
         df_clientes = pd.read_excel(xls, sheet_name=aba_dados)
         df_parcelas = pd.read_excel(xls, sheet_name=aba_parcelas)
 
-        # Normaliza colunas
         df_condominios = _normalizar_colunas_condominios(df_condominios)
         df_clientes = _normalizar_colunas_dados(df_clientes)
         df_parcelas = _normalizar_colunas_parcelas(df_parcelas)
 
-        # Valida colunas mínimas
         if 'ID' not in df_condominios.columns or 'Condomínio' not in df_condominios.columns:
             return None, None, None, "❌ Aba Condominios sem colunas 'ID' e/ou 'Condomínio'."
         if 'CONDOMANIO' not in df_clientes.columns or 'ID' not in df_clientes.columns:
@@ -448,7 +437,6 @@ def _calcular_inadimplencia_evolutiva(
 
     mapa_cli_cond = cli[['ID', 'CONDOMANIO', '_is_ativo']].drop_duplicates('ID')
 
-    # Base de clientes ativos (da aba Dados)
     total_ativos_por_cond = (
         mapa_cli_cond[mapa_cli_cond['_is_ativo']]
         .groupby('CONDOMANIO').size().rename('clientes_ativos_base')
@@ -461,6 +449,11 @@ def _calcular_inadimplencia_evolutiva(
     parcelas_areceber = parcelas_areceber.merge(
         mapa_cli_cond[['ID', 'CONDOMANIO']], on='ID', how='inner'
     )
+
+    if 'CONDOMANIO' not in parcelas_areceber.columns:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    ids_desativados = set(mapa_cli_cond[~mapa_cli_cond['_is_ativo']]['ID'].unique())
 
     resultados = []
     cursor = data_inicio.replace(day=1)
@@ -491,20 +484,21 @@ def _calcular_inadimplencia_evolutiva(
             'clientes_inadimplentes': 0, 'parcelas_vencidas': 0, 'valor_em_atraso': 0.0,
         })
 
-        # Base de clientes ativos (original)
         agg['clientes_ativos_base'] = agg['CONDOMANIO'].map(total_ativos_por_cond).fillna(0).astype(int)
 
-        # Clientes desativados que possuem alguma parcela "A receber" com vencimento até fim_mes
-        clientes_desativados_com_parcela = parcelas_areceber[
-            (parcelas_areceber[col_venc] <= fim_mes)
-        ].merge(
-            mapa_cli_cond[~mapa_cli_cond['_is_ativo']][['ID', 'CONDOMANIO']],
-            on='ID', how='inner'
-        ).groupby('CONDOMANIO')['ID'].nunique().rename('clientes_desativados_com_parcela')
+        # Clientes desativados com parcela "A receber" vencida até fim_mes
+        clientes_desativados_com_parcela = (
+            parcelas_areceber[
+                (parcelas_areceber[col_venc] <= fim_mes)
+                & (parcelas_areceber['ID'].isin(ids_desativados))
+            ]
+            .groupby('CONDOMANIO')['ID']
+            .nunique()
+            .rename('clientes_desativados_com_parcela')
+        )
 
         agg['clientes_desativados_com_parcela'] = agg['CONDOMANIO'].map(clientes_desativados_com_parcela).fillna(0).astype(int)
 
-        # Universo total para cálculo da taxa = ativos + desativados com parcela a receber
         agg['clientes_ativos'] = agg['clientes_ativos_base'] + agg['clientes_desativados_com_parcela']
 
         agg['taxa_inadimplencia'] = np.where(
