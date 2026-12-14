@@ -312,3 +312,25 @@ def _handle_persistent_login(login):
             # 5. Registra sessão ativa
             if "active_sessions" not in st.session_state:
                 st.session_state["active_sessions"] = {}
+            st.session_state["active_sessions"][token] = {
+                "login": login,
+                "expira_em": expira_em
+            }
+
+            st.toast(
+                "✅ Sessão persistente ativada! Você permanecerá conectado por 30 dias.",
+                icon="🔒"
+            )
+            return True
+        else:
+            # Remove token do MongoDB se não salvou no localStorage
+            usuarios_coll.update_one(
+                {"login": login},
+                {"$unset": {"token_autologin": "", "token_expira_em": ""}}
+            )
+            st.warning("⚠️ Não foi possível salvar o token no navegador. 'Manter conectado' desativado.")
+            return False
+
+    except Exception as e:
+        st.error(f"❌ Erro ao configurar persistência: {e}")
+        return False
