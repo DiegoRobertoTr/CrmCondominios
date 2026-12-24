@@ -51,6 +51,7 @@ MODELOS_ROTEADORES = [
 PLANOS = [
     "1000MB: 99,99",
     "800MB+Canais: 59,99 Exclusivo Vibe Sunset",
+    "800MB + Prime Video: 99,99",
     "600MB+Disney+Premiere: 149,98",
     "600MB+Tracecanais+Telecine+Premiere: 159,97",
     "800MB + 1 Streaming: R$119,99",
